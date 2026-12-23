@@ -22,6 +22,7 @@ Purpose:
 """
 
 import threading
+import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,8 @@ import collector.autoscaling as autoscaling_collector
 import collector.cloudtrail as cloudtrail_collector
 import collector.cloudwatch as cloudwatch_collector
 from analyzer.analyzer import Analyzer
+from utils.alarm_lookup import AlarmLookup
+from utils.aws_clients import get_cloudwatch_client
 from utils.dashboard_export import export as export_dashboard_feed
 from utils.execution_summary import ExecutionSummary
 from utils.logger import get_logger
@@ -117,7 +120,18 @@ class InvestigationManager:
                 )
             self._busy = True
 
-            run_id = datetime.now(IST).strftime("%d-%m-%Y_%H-%M-%S")
+            # A bare 1-second-resolution timestamp can collide across two
+            # runs started in the same second (issue #7) - the second
+            # claim would silently overwrite the first run's dict entry
+            # under self._runs, and a still-finishing first run's trailing
+            # writes (e.g. a progress callback firing just as _finish()
+            # releases _busy) could then land on the new run's state. The
+            # uuid suffix makes every run_id unique regardless of timing;
+            # parse_run_id() (utils/dashboard_export.py) already treats an
+            # unparsable run_id as "fall back to the summary's own
+            # start_time field" for older, un-suffixed run_ids, so this
+            # changes nothing for historical runs already on disk.
+            run_id = f"{datetime.now(IST).strftime('%d-%m-%Y_%H-%M-%S')}-{uuid.uuid4().hex[:8]}"
 
             self._runs[run_id] = {
                 "run_id": run_id,
@@ -189,20 +203,56 @@ class InvestigationManager:
     # Background workers - reuse existing collector/Analyzer code only
     # -----------------------------------------------------
 
+    @staticmethod
+    def _run_collector_isolated(name: str, collector_main, *args, **kwargs) -> bool:
+        """Runs one collector's main() in isolation (issue #9). All four
+        collector.main() calls used to share a single try/except with
+        Analyzer.run_all()/run() - one collector's AWS failure (bad
+        permissions, throttling, a transient API error) aborted the
+        ENTIRE investigation, even when the other three collectors, and
+        Analyzer, would have been perfectly fine. context_builder.py
+        already treats a missing/stale raw JSON file as "no data from
+        that collector" rather than crashing (see its load_json()
+        docstring's stale-rejection and not-found paths), so continuing
+        with whatever collectors DID succeed produces a useful, if less
+        complete, RCA instead of no RCA at all. Returns True on success.
+        Extra args/kwargs (e.g. a shared AlarmLookup - see
+        _execute_full()) are forwarded to collector_main()."""
+        try:
+            collector_main(*args, **kwargs)
+            return True
+        except Exception as exc:
+            logger.error(f"{name} collector failed for this investigation - continuing with the others")
+            logger.exception(exc)
+            return False
+
+    @staticmethod
+    def _shared_alarm_lookup() -> AlarmLookup:
+        """One describe_alarms() call per investigation run, shared by the
+        cloudwatch/alb/autoscaling collectors (issue #10) - each used to
+        build its own AlarmLookup, fetching the same account-wide alarm
+        list 3 times per run. AlarmLookup._load() already swallows its
+        own failures internally (logs and leaves self.alarms empty), so
+        a describe_alarms() failure here degrades to "no alarms found"
+        for all three collectors rather than raising."""
+        return AlarmLookup(get_cloudwatch_client())
+
     def _execute_full(self, run_id: str):
         on_progress = self._make_progress_callback(run_id)
         try:
+            alarm_lookup = self._shared_alarm_lookup()
+
             on_progress("COLLECTING_METRICS", 2)
-            cloudwatch_collector.main()
+            self._run_collector_isolated("cloudwatch", cloudwatch_collector.main, alarm_lookup=alarm_lookup)
 
             on_progress("COLLECTING_METRICS", 5)
-            alb_collector.main()
+            self._run_collector_isolated("alb", alb_collector.main, alarm_lookup=alarm_lookup)
 
             on_progress("COLLECTING_METRICS", 8)
-            autoscaling_collector.main()
+            self._run_collector_isolated("autoscaling", autoscaling_collector.main, alarm_lookup=alarm_lookup)
 
             on_progress("COLLECTING_METRICS", 10)
-            cloudtrail_collector.main()
+            self._run_collector_isolated("cloudtrail", cloudtrail_collector.main)
 
             analyzer = Analyzer()
             analyzer.run_all(run_id=run_id, on_progress=on_progress)
@@ -229,17 +279,31 @@ class InvestigationManager:
         summary.instances_discovered = 1
 
         try:
+            alarm_lookup = self._shared_alarm_lookup()
+
+            # resource_id (issue #10): forwarded to each collector so only
+            # the resource actually being investigated pays for its full
+            # CloudWatch metrics - every other EC2 instance/ALB/ASG gets
+            # an identity-only skeleton entry instead of a full fleet
+            # re-collection. See each collector's main()/collect_*
+            # docstring for the detailed rationale.
             on_progress("COLLECTING_METRICS", 2, resource_id)
-            cloudwatch_collector.main()
+            self._run_collector_isolated(
+                "cloudwatch", cloudwatch_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id
+            )
 
             on_progress("COLLECTING_METRICS", 5, resource_id)
-            alb_collector.main()
+            self._run_collector_isolated(
+                "alb", alb_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id
+            )
 
             on_progress("COLLECTING_METRICS", 8, resource_id)
-            autoscaling_collector.main()
+            self._run_collector_isolated(
+                "autoscaling", autoscaling_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id
+            )
 
             on_progress("COLLECTING_METRICS", 10, resource_id)
-            cloudtrail_collector.main()
+            self._run_collector_isolated("cloudtrail", cloudtrail_collector.main)
 
             analyzer = Analyzer()
             context_filename = f"{resource_id}.json"

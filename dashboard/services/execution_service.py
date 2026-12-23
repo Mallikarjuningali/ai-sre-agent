@@ -23,6 +23,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from .config import AppConfig
+from .rest_backend import RestBackendBase
 
 
 class ExecutionActionError(Exception):
@@ -44,18 +45,8 @@ class UnavailableExecutionBackend(ExecutionBackend):
         raise ExecutionActionError(self._MESSAGE)
 
 
-class RestExecutionBackend(ExecutionBackend):
+class RestExecutionBackend(ExecutionBackend, RestBackendBase):
     """Calls the real backend endpoint."""
-
-    def __init__(self, base_url: str, api_key: str | None = None):
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
-
-    def _headers(self) -> dict:
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        return headers
 
     def delete_executions(self, run_ids: list[str]) -> dict:
         import requests

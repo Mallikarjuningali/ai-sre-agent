@@ -29,6 +29,7 @@ Purpose:
 from __future__ import annotations
 
 import threading
+import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -131,7 +132,11 @@ class CostExplorerManager:
                 )
             self._busy = True
 
-            run_id = datetime.now(IST).strftime("%d-%m-%Y_%H-%M-%S_cost")
+            # uuid suffix so two refreshes started in the same second
+            # never collide on the same self._runs key (issue #7) - see
+            # InvestigationManager._claim_run_id()'s own identical fix for
+            # the full rationale.
+            run_id = f"{datetime.now(IST).strftime('%d-%m-%Y_%H-%M-%S')}_cost-{uuid.uuid4().hex[:8]}"
 
             self._runs[run_id] = {
                 "run_id": run_id,

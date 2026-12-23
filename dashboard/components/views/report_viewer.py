@@ -8,6 +8,8 @@ showing live progress; this page is where the *result* actually lives.
 """
 from __future__ import annotations
 
+import html
+
 import streamlit as st
 
 from services import FollowUpActionError, LogInvestigationActionError
@@ -23,6 +25,17 @@ _EXPANDED_KEY = "report_viewer_expanded_id"
 _FOLLOW_UP_ERROR_KEY = "report_viewer_follow_up_error"
 _LOG_INVESTIGATION_ERROR_KEY = "report_viewer_log_investigation_error"
 _LOG_INVESTIGATION_SUPPORTED_TYPES = ("EC2 Instance", "Load Balancer", "Auto Scaling Group")
+
+# Async job tracking (issue #8) - "Ask"/"Investigate Logs" used to block
+# the whole Streamlit session inside st.spinner() for the full ~60s/90s
+# Gemini call. Now they start a backend job and return immediately; the
+# job_id lives here in session_state, and a @st.fragment(run_every=2)
+# polls it every couple seconds without blocking anything else on the
+# page - mirrors investigation_launcher.py's own _SESSION_KEY/
+# _progress_fragment pattern, applied per follow-up-question/
+# log-investigation instead of per investigation run.
+_FOLLOW_UP_JOB_KEY = "report_viewer_follow_up_job"
+_LOG_INVESTIGATION_JOB_KEY = "report_viewer_log_investigation_job"
 
 
 def render(services, config) -> None:
@@ -141,9 +154,9 @@ def _render_overview_card(run_id: str, execution: dict | None, reports: list[dic
                     status = execution.get("status")
                     st.markdown(status_badge(status) if status else "—", unsafe_allow_html=True)
                 elif label == "Run ID":
-                    st.markdown(f'<span class="ao-mono" style="font-size:13px;">{value}</span>', unsafe_allow_html=True)
+                    st.markdown(f'<span class="ao-mono" style="font-size:13px;">{html.escape(str(value))}</span>', unsafe_allow_html=True)
                 else:
-                    st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{value}</div>', unsafe_allow_html=True)
+                    st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{html.escape(str(value))}</div>', unsafe_allow_html=True)
 
         st.markdown("<div style='height:0.8rem'></div>", unsafe_allow_html=True)
 
@@ -157,7 +170,7 @@ def _render_overview_card(run_id: str, execution: dict | None, reports: list[dic
         for col, (label, value) in zip(row2, row2_fields):
             with col:
                 st.markdown(f'<div class="ao-kpi-label">{label}</div>', unsafe_allow_html=True)
-                st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{value}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{html.escape(str(value))}</div>', unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -181,11 +194,11 @@ def _render_resource_card(report: dict, report_key: str, is_expanded: bool) -> N
             st.markdown(
                 f"""
                 <div style="display:flex; align-items:center; gap:10px; margin-bottom:4px;">
-                  <span style="font-size:14.5px; font-weight:700; color:var(--text-primary);">{report.get("instance_id", "—")}</span>
+                  <span style="font-size:14.5px; font-weight:700; color:var(--text-primary);">{html.escape(str(report.get("instance_id", "—")))}</span>
                   {badge_html}
                 </div>
-                <div style="font-size:12px; color:var(--text-muted); margin-bottom:6px;">{report.get("resource_type", "EC2 Instance")}</div>
-                <div style="font-size:13px; color:var(--text-secondary); line-height:1.45;">{_truncate(report.get("summary"))}</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-bottom:6px;">{html.escape(str(report.get("resource_type", "EC2 Instance")))}</div>
+                <div style="font-size:13px; color:var(--text-secondary); line-height:1.45;">{html.escape(_truncate(report.get("summary")))}</div>
                 """,
                 unsafe_allow_html=True,
             )
@@ -217,9 +230,9 @@ def _render_resource_overview_card(report: dict) -> None:
                 if label == "Severity":
                     st.markdown(severity_badge(report.get("severity", "")), unsafe_allow_html=True)
                 elif label == "Resource ID":
-                    st.markdown(f'<span class="ao-mono" style="font-size:13px;">{value}</span>', unsafe_allow_html=True)
+                    st.markdown(f'<span class="ao-mono" style="font-size:13px;">{html.escape(str(value))}</span>', unsafe_allow_html=True)
                 else:
-                    st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{value}</div>', unsafe_allow_html=True)
+                    st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{html.escape(str(value))}</div>', unsafe_allow_html=True)
     st.markdown("<div style='height:0.9rem'></div>", unsafe_allow_html=True)
 
 
@@ -235,9 +248,9 @@ def _render_ai_investigation_card(report: dict) -> None:
             f"""
             <div style="display:flex; align-items:center; gap:10px; margin-bottom:0.6rem;">
               {badge_html}
-              <span class="ao-mono" style="font-size:12.5px; color:var(--text-secondary);">{report.get("instance_id", "—")}</span>
+              <span class="ao-mono" style="font-size:12.5px; color:var(--text-secondary);">{html.escape(str(report.get("instance_id", "—")))}</span>
             </div>
-            <div style="font-size:14px; color:var(--text-primary); line-height:1.5;">{report.get("summary", "No summary available.")}</div>
+            <div style="font-size:14px; color:var(--text-primary); line-height:1.5;">{html.escape(str(report.get("summary", "No summary available.")))}</div>
             """,
             unsafe_allow_html=True,
         )
@@ -253,7 +266,7 @@ def _render_root_cause_card(report: dict) -> None:
                 f"""
                 <div style="background:var(--red-soft); border:1px solid rgba(239,68,68,0.3); border-radius:var(--radius-sm);
                             padding:0.9rem 1.1rem; font-size:14px; color:var(--text-primary); line-height:1.5;">
-                  {root_cause}
+                  {html.escape(str(root_cause))}
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -271,7 +284,7 @@ def _render_evidence_card(report: dict) -> None:
             items_html = "".join(
                 f'<div style="display:flex; gap:9px; padding:0.5rem 0; border-bottom:1px solid var(--border-subtle);">'
                 f'<span style="color:var(--text-muted); font-size:12px; margin-top:2px;">▸</span>'
-                f'<span style="font-size:13.5px; color:var(--text-primary); line-height:1.45;">{e}</span></div>'
+                f'<span style="font-size:13.5px; color:var(--text-primary); line-height:1.45;">{html.escape(str(e))}</span></div>'
                 for e in evidence
             )
             st.markdown(items_html, unsafe_allow_html=True)
@@ -287,7 +300,7 @@ def _render_recommendations_card(report: dict) -> None:
             items_html = "".join(
                 f'<div style="display:flex; gap:9px; padding:0.5rem 0; border-bottom:1px solid var(--border-subtle);">'
                 f'<span style="color:var(--green); font-size:13px; margin-top:2px;">✓</span>'
-                f'<span style="font-size:13.5px; color:var(--text-primary); line-height:1.45;">{r}</span></div>'
+                f'<span style="font-size:13.5px; color:var(--text-primary); line-height:1.45;">{html.escape(str(r))}</span></div>'
                 for r in recommendations
             )
             st.markdown(items_html, unsafe_allow_html=True)
@@ -307,7 +320,7 @@ def _render_kpi_row(cols, fields) -> None:
     for col, (label, value) in zip(cols, fields):
         with col:
             st.markdown(f'<div class="ao-kpi-label">{label}</div>', unsafe_allow_html=True)
-            st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{value}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div style="font-size:14px; font-weight:600; margin-top:2px;">{html.escape(str(value))}</div>', unsafe_allow_html=True)
 
 
 def _render_telemetry_card(report: dict) -> None:
@@ -392,7 +405,7 @@ def _render_auto_scaling_group_telemetry(telemetry: dict) -> None:
             f'<div style="display:flex; gap:9px; padding:0.4rem 0; border-bottom:1px solid var(--border-subtle);">'
             f'<span style="color:var(--text-muted); font-size:12px; margin-top:2px;">▸</span>'
             f'<span style="font-size:13px; color:var(--text-primary); line-height:1.45;">'
-            f'<strong>{activity.get("status") or "—"}</strong> — {activity.get("description") or "No description"}</span></div>'
+            f'<strong>{html.escape(str(activity.get("status") or "—"))}</strong> — {html.escape(str(activity.get("description") or "No description"))}</span></div>'
             for activity in scaling_activities[:5]
         )
         st.markdown(items_html, unsafe_allow_html=True)
@@ -443,14 +456,14 @@ def _render_log_pattern_row(pattern: dict) -> None:
     if examples:
         example_html = (
             '<div style="font-size:12px; color:var(--text-muted); margin-top:2px; font-family:monospace;">'
-            f'{examples[0]}</div>'
+            f'{html.escape(str(examples[0]))}</div>'
         )
     st.markdown(
         f"""
         <div style="padding:0.5rem 0; border-bottom:1px solid var(--border-subtle);">
           <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px;">
-            <span style="font-size:13px; color:var(--text-primary); font-family:monospace;">{pattern.get("pattern") or "—"}</span>
-            <span style="font-size:12.5px; font-weight:700; color:var(--text-secondary); white-space:nowrap;">{pattern.get("count", 0)}</span>
+            <span style="font-size:13px; color:var(--text-primary); font-family:monospace;">{html.escape(str(pattern.get("pattern") or "—"))}</span>
+            <span style="font-size:12.5px; font-weight:700; color:var(--text-secondary); white-space:nowrap;">{html.escape(str(pattern.get("count", 0)))}</span>
           </div>
           {example_html}
         </div>
@@ -463,8 +476,8 @@ def _render_log_timeline_row(entry: dict) -> None:
     st.markdown(
         f"""
         <div style="display:flex; gap:9px; padding:0.3rem 0; border-bottom:1px solid var(--border-subtle);">
-          <span style="color:var(--text-muted); font-size:12px; font-family:monospace; white-space:nowrap;">{entry.get("timestamp") or "—"}</span>
-          <span style="font-size:13px; color:var(--text-primary);">{entry.get("description") or ""}</span>
+          <span style="color:var(--text-muted); font-size:12px; font-family:monospace; white-space:nowrap;">{html.escape(str(entry.get("timestamp") or "—"))}</span>
+          <span style="font-size:13px; color:var(--text-primary);">{html.escape(str(entry.get("description") or ""))}</span>
         </div>
         """,
         unsafe_allow_html=True,
@@ -496,7 +509,7 @@ def _render_investigation_plan_block(investigation_plan: dict) -> None:
         return
     components = investigation_plan.get("components") or []
     st.markdown(
-        f'<div style="font-size:12.5px; color:var(--text-secondary); margin-bottom:0.5rem;">{investigation_plan.get("reason") or ""}</div>',
+        f'<div style="font-size:12.5px; color:var(--text-secondary); margin-bottom:0.5rem;">{html.escape(str(investigation_plan.get("reason") or ""))}</div>',
         unsafe_allow_html=True,
     )
     if components:
@@ -507,9 +520,9 @@ def _render_investigation_plan_block(investigation_plan: dict) -> None:
             st.markdown(
                 f"""
                 <div style="padding:0.4rem 0; border-bottom:1px solid var(--border-subtle);">
-                  <div style="font-size:13px; font-weight:600; color:var(--text-primary);">{component.get("component", "").replace("_", " ").title()}</div>
-                  <div style="font-size:12px; color:var(--text-muted); margin-top:1px;">Logs checked: {log_sources or "—"}</div>
-                  <div style="font-size:12px; color:var(--text-muted);">Evidence checked for: {evidence_terms or "—"}</div>
+                  <div style="font-size:13px; font-weight:600; color:var(--text-primary);">{html.escape(str(component.get("component", "")).replace("_", " ").title())}</div>
+                  <div style="font-size:12px; color:var(--text-muted); margin-top:1px;">Logs checked: {html.escape(log_sources) or "—"}</div>
+                  <div style="font-size:12px; color:var(--text-muted);">Evidence checked for: {html.escape(evidence_terms) or "—"}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -543,8 +556,8 @@ def _render_sources_checked_table(sources) -> None:
             <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;
                         padding:0.4rem 0; border-bottom:1px solid var(--border-subtle);">
               <div>
-                <span style="font-size:13px; font-weight:600; color:var(--text-primary);">{icon} {name}</span>
-                <span style="font-size:11.5px; color:var(--text-muted); margin-left:6px;">{label}</span>
+                <span style="font-size:13px; font-weight:600; color:var(--text-primary);">{html.escape(str(icon))} {html.escape(str(name))}</span>
+                <span style="font-size:11.5px; color:var(--text-muted); margin-left:6px;">{html.escape(str(label))}</span>
               </div>
               <div style="font-size:12.5px; color:var(--text-secondary); white-space:nowrap;">
                 {format_number(source.get("events_found", 0))} events &middot; {format_number(source.get("relevant_events", 0))} relevant
@@ -581,7 +594,7 @@ def _render_correlation_block(correlation: dict) -> None:
         f"""
         <div style="margin-top:0.5rem; padding:0.5rem 0.8rem; background:{color}; border-radius:var(--radius-sm);">
           <span style="font-size:12.5px; font-weight:700; color:var(--text-primary);">{icon} {label}</span>
-          {f'<div style="font-size:12.5px; color:var(--text-secondary); margin-top:2px;">{reasoning}</div>' if reasoning else ""}
+          {f'<div style="font-size:12.5px; color:var(--text-secondary); margin-top:2px;">{html.escape(reasoning)}</div>' if reasoning else ""}
         </div>
         """,
         unsafe_allow_html=True,
@@ -604,7 +617,7 @@ def _render_log_evidence_results(evidence_package: dict, analysis: dict, investi
         if analysis.get("log_analysis_summary"):
             st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
             st.markdown(
-                f'<div style="font-size:13.5px; color:var(--text-secondary); line-height:1.5;">{analysis["log_analysis_summary"]}</div>',
+                f'<div style="font-size:13.5px; color:var(--text-secondary); line-height:1.5;">{html.escape(str(analysis["log_analysis_summary"]))}</div>',
                 unsafe_allow_html=True,
             )
         return
@@ -616,7 +629,7 @@ def _render_log_evidence_results(evidence_package: dict, analysis: dict, investi
     st.markdown(
         f"""
         <div style="display:flex; gap:18px; margin-bottom:0.7rem; flex-wrap:wrap;">
-          <div><div class="ao-kpi-label">Source</div><div style="font-size:13.5px; font-weight:600;">{source_label}</div></div>
+          <div><div class="ao-kpi-label">Source</div><div style="font-size:13.5px; font-weight:600;">{html.escape(str(source_label))}</div></div>
           <div><div class="ao-kpi-label">Total Events</div><div style="font-size:13.5px; font-weight:600;">{format_number(total_events)}</div></div>
           <div><div class="ao-kpi-label">Relevant Events</div><div style="font-size:13.5px; font-weight:600;">{format_number(relevant_events)}</div></div>
         </div>
@@ -654,7 +667,7 @@ def _render_log_evidence_results(evidence_package: dict, analysis: dict, investi
     st.markdown("<div style='height:0.7rem'></div>", unsafe_allow_html=True)
     st.markdown('<div class="ao-kpi-label" style="margin-bottom:0.3rem;">AI Log Analysis</div>', unsafe_allow_html=True)
     st.markdown(
-        f'<div style="font-size:13.5px; color:var(--text-primary); line-height:1.5;">{analysis.get("log_analysis_summary") or "—"}</div>',
+        f'<div style="font-size:13.5px; color:var(--text-primary); line-height:1.5;">{html.escape(str(analysis.get("log_analysis_summary") or "—"))}</div>',
         unsafe_allow_html=True,
     )
 
@@ -667,7 +680,7 @@ def _render_log_evidence_results(evidence_package: dict, analysis: dict, investi
               <div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted); margin-bottom:2px;">
                 WHAT THE LOGS ESTABLISH
               </div>
-              <div style="font-size:13px; color:var(--text-primary); line-height:1.5;">{established_by_logs}</div>
+              <div style="font-size:13px; color:var(--text-primary); line-height:1.5;">{html.escape(str(established_by_logs))}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -675,7 +688,7 @@ def _render_log_evidence_results(evidence_package: dict, analysis: dict, investi
 
     uncertainty = analysis.get("uncertainty") or []
     if uncertainty:
-        items = "".join(f'<div style="font-size:12px; color:var(--text-muted); padding:0.15rem 0;">⚠ {u}</div>' for u in uncertainty)
+        items = "".join(f'<div style="font-size:12px; color:var(--text-muted); padding:0.15rem 0;">⚠ {html.escape(str(u))}</div>' for u in uncertainty)
         st.markdown(f'<div style="margin-top:0.4rem;">{items}</div>', unsafe_allow_html=True)
 
     _render_correlation_block(analysis.get("correlation"))
@@ -692,7 +705,7 @@ def _render_log_evidence_results(evidence_package: dict, analysis: dict, investi
                 <span style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted);">ADDITIONAL / UPDATED RCA</span>
                 {confidence_html}
               </div>
-              <div style="font-size:14px; color:var(--text-primary); line-height:1.5;">{analysis.get("updated_root_cause") or "—"}</div>
+              <div style="font-size:14px; color:var(--text-primary); line-height:1.5;">{html.escape(str(analysis.get("updated_root_cause") or "—"))}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -716,6 +729,13 @@ def _render_log_investigation_card(services, run_id: str, report: dict, report_k
         error = st.session_state.pop(f"{_LOG_INVESTIGATION_ERROR_KEY}_{report_key}", None)
         if error:
             st.error(error)
+
+        job_key = f"{_LOG_INVESTIGATION_JOB_KEY}_{report_key}"
+        if st.session_state.get(job_key):
+            # A job is already in flight for this card - poll it instead
+            # of showing stale results/the button underneath it.
+            _log_investigation_pending_fragment(services, report_key, job_key)
+            return
 
         try:
             results = services.log_investigation.get_results(investigation_id)
@@ -741,24 +761,62 @@ def _render_log_investigation_card(services, run_id: str, report: dict, report_k
             )
             button_label = "🔍 Investigate Logs"
 
-        submitting_key = f"log_investigation_submitting_{report_key}"
         if st.button(button_label, key=f"log_investigation_button_{report_key}", type="primary"):
-            if not st.session_state.get(submitting_key):
-                st.session_state[submitting_key] = True
-                _handle_log_investigation(services, investigation_id, report_key, submitting_key)
+            _start_log_investigation(services, investigation_id, report_key, job_key)
 
 
-def _handle_log_investigation(services, investigation_id: str, report_key: str, submitting_key: str) -> None:
+def _start_log_investigation(services, investigation_id: str, report_key: str, job_key: str) -> None:
     try:
-        with st.spinner("Fetching bounded log evidence and asking AegisOps to analyze it…"):
-            services.log_investigation.investigate(investigation_id)
+        started = services.log_investigation.start_investigate(investigation_id)
     except LogInvestigationActionError as exc:
-        st.session_state.pop(submitting_key, None)
         st.session_state[f"{_LOG_INVESTIGATION_ERROR_KEY}_{report_key}"] = str(exc)
         st.rerun()
         return
 
-    st.session_state.pop(submitting_key, None)
+    st.session_state[job_key] = {"job_id": started.get("job_id"), "investigation_id": investigation_id}
+    st.rerun()
+
+
+@st.fragment(run_every=2)
+def _log_investigation_pending_fragment(services, report_key: str, job_key: str) -> None:
+    job_info = st.session_state.get(job_key)
+    if not job_info:
+        return
+
+    try:
+        status = services.log_investigation.get_job_status(job_info["investigation_id"], job_info["job_id"])
+    except LogInvestigationActionError:
+        st.caption("🔍 Fetching bounded log evidence and asking AegisOps to analyze it… reconnecting to backend status feed…")
+        return
+
+    if status is None:
+        # job_id unknown to the backend (e.g. it restarted mid-run) -
+        # surface as a clear failure instead of polling forever.
+        st.session_state.pop(job_key, None)
+        st.session_state[f"{_LOG_INVESTIGATION_ERROR_KEY}_{report_key}"] = (
+            "Lost track of this log investigation (the backend may have restarted). Please try again."
+        )
+        st.rerun()
+        return
+
+    job_status = status.get("status")
+
+    if job_status in ("QUEUED", "RUNNING"):
+        st.caption("🔍 Fetching bounded log evidence and asking AegisOps to analyze it… this can take a couple of minutes.")
+        return
+
+    if job_status == "FAILED":
+        st.session_state.pop(job_key, None)
+        st.session_state[f"{_LOG_INVESTIGATION_ERROR_KEY}_{report_key}"] = (
+            status.get("error") or "Log investigation failed."
+        )
+        st.rerun()
+        return
+
+    # COMPLETED - the result is already persisted server-side (investigate()
+    # itself saved it); drop the job and let the normal render path above
+    # pick it up via get_results() on the next rerun, exactly as before.
+    st.session_state.pop(job_key, None)
     st.rerun()
 
 
@@ -779,7 +837,7 @@ _CONFIDENCE_COLORS = {
 
 def _confidence_badge(confidence: str) -> str:
     fg, bg = _CONFIDENCE_COLORS.get(str(confidence or "").upper(), _CONFIDENCE_COLORS["LOW"])
-    return f'<span style="background:{bg}; color:{fg}; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:700;">{confidence}</span>'
+    return f'<span style="background:{bg}; color:{fg}; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:700;">{html.escape(str(confidence))}</span>'
 
 
 def _investigation_id_for(run_id: str, report: dict) -> str | None:
@@ -798,7 +856,7 @@ def _render_conversation_turn(turn: dict) -> None:
             f"""
             <div style="margin-bottom:0.6rem;">
               <div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted); margin-bottom:3px;">YOU ASKED</div>
-              <div style="font-size:14px; color:var(--text-primary);">{content}</div>
+              <div style="font-size:14px; color:var(--text-primary);">{html.escape(str(content))}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -812,9 +870,9 @@ def _render_conversation_turn(turn: dict) -> None:
             f'<div style="display:flex; gap:8px; padding:0.2rem 0;">'
             f'<span style="color:var(--text-muted); font-size:12px;">▸</span>'
             f'<span style="font-size:12.5px; color:var(--text-secondary); line-height:1.4;">'
-            f'{e.get("observation") or ""}'
-            f'{" — " + e.get("signal") if e.get("signal") else ""}'
-            f'{" (" + e.get("timestamp") + ")" if e.get("timestamp") else ""}</span></div>'
+            f'{html.escape(str(e.get("observation") or ""))}'
+            f'{html.escape(" — " + str(e.get("signal"))) if e.get("signal") else ""}'
+            f'{html.escape(" (" + str(e.get("timestamp")) + ")") if e.get("timestamp") else ""}</span></div>'
             for e in evidence_used if isinstance(e, dict) and e.get("observation")
         )
         if items:
@@ -828,7 +886,7 @@ def _render_conversation_turn(turn: dict) -> None:
     uncertainty_html = ""
     if uncertainties:
         items = "".join(
-            f'<div style="font-size:12px; color:var(--text-muted); padding:0.15rem 0;">⚠ {u}</div>'
+            f'<div style="font-size:12px; color:var(--text-muted); padding:0.15rem 0;">⚠ {html.escape(str(u))}</div>'
             for u in uncertainties if u
         )
         uncertainty_html = f'<div style="margin-top:0.4rem;">{items}</div>'
@@ -844,7 +902,7 @@ def _render_conversation_turn(turn: dict) -> None:
             <div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted);">AEGISOPS</div>
             {confidence_html}
           </div>
-          <div style="font-size:14px; color:var(--text-primary); line-height:1.5;">{content}</div>
+          <div style="font-size:14px; color:var(--text-primary); line-height:1.5;">{html.escape(str(content))}</div>
           {evidence_html}
           {uncertainty_html}
         </div>
@@ -896,6 +954,13 @@ def _render_follow_up_card(services, run_id: str, report: dict, report_key: str)
         if error:
             st.error(error)
 
+        job_key = f"{_FOLLOW_UP_JOB_KEY}_{report_key}"
+        if st.session_state.get(job_key):
+            # A question is already in flight for this card - poll it
+            # instead of showing the composer underneath it.
+            _follow_up_pending_fragment(services, report_key, job_key)
+            return
+
         input_key = _follow_up_input_key(report_key)
         col_input, col_button = st.columns([5, 1])
         with col_input:
@@ -909,47 +974,100 @@ def _render_follow_up_card(services, run_id: str, report: dict, report_key: str)
             ask_clicked = st.button("Ask", key=f"follow_up_ask_{report_key}", width="stretch", type="primary")
 
         if ask_clicked:
-            submitting_key = f"follow_up_submitting_{report_key}"
-            if not st.session_state.get(submitting_key):
-                # A request for this card is already in flight (a rapid
-                # double-click landing two events in the same run) -
-                # ignore the extra click rather than firing a second
-                # follow-up request; this flag is always cleared again
-                # right before the resulting rerun, below.
-                st.session_state[submitting_key] = True
-                _handle_follow_up_question(services, investigation_id, question, report_key, input_key, submitting_key)
+            _start_follow_up_question(services, investigation_id, question, report_key, input_key, job_key)
 
 
-def _handle_follow_up_question(
-    services, investigation_id: str, question: str, report_key: str, input_key: str, submitting_key: str
+def _start_follow_up_question(
+    services, investigation_id: str, question: str, report_key: str, input_key: str, job_key: str
 ) -> None:
     if not (question or "").strip():
-        st.session_state.pop(submitting_key, None)
         st.session_state[f"{_FOLLOW_UP_ERROR_KEY}_{report_key}"] = "Please enter a question before clicking Ask."
         st.rerun()
         return
 
     try:
-        with st.spinner("AegisOps is reviewing the investigation evidence…"):
-            services.follow_up.ask(investigation_id, question)
+        started = services.follow_up.start_ask(investigation_id, question)
     except FollowUpActionError as exc:
-        # The investigation data itself is untouched and the prior
-        # conversation is not lost - only this one new question failed.
         # The composer is deliberately left untouched (no input_key
         # change, no pop) so the user's question is still there to retry.
-        st.session_state.pop(submitting_key, None)
         st.session_state[f"{_FOLLOW_UP_ERROR_KEY}_{report_key}"] = str(exc)
         st.rerun()
         return
 
-    # Success: the question + answer are already persisted server-side
-    # (services.follow_up.ask() itself appended the turn) and will show up
-    # in conversation history on the next render via get_conversation().
-    # Advance the composer's version so it renders as a brand new,
-    # genuinely empty widget - see _follow_up_input_key().
-    st.session_state.pop(submitting_key, None)
+    st.session_state[job_key] = {
+        "job_id": started.get("job_id"), "investigation_id": investigation_id, "question": question,
+    }
+    # The question has been sent - advance the composer's version so it
+    # renders as a brand new, genuinely empty widget - see
+    # _follow_up_input_key(). The pending fragment below shows the
+    # question being asked while AegisOps works on it.
     st.session_state[f"follow_up_question_version_{report_key}"] = (
         st.session_state.get(f"follow_up_question_version_{report_key}", 0) + 1
     )
     st.session_state.pop(input_key, None)
     st.rerun()
+
+
+@st.fragment(run_every=2)
+def _follow_up_pending_fragment(services, report_key: str, job_key: str) -> None:
+    job_info = st.session_state.get(job_key)
+    if not job_info:
+        return
+
+    # Show the question being asked right away, mirroring
+    # _render_conversation_turn()'s own "YOU ASKED" bubble, while waiting.
+    _render_conversation_turn({"role": "user", "content": job_info.get("question", "")})
+
+    try:
+        status = services.follow_up.get_ask_status(job_info["investigation_id"], job_info["job_id"])
+    except FollowUpActionError:
+        st.caption("⏳ AegisOps is reviewing the investigation evidence… reconnecting to backend status feed…")
+        return
+
+    if status is None:
+        # job_id unknown to the backend (e.g. it restarted mid-question) -
+        # surface as a clear failure instead of polling forever. Restore
+        # the question into a fresh composer so it isn't lost.
+        _restore_failed_question(
+            report_key, job_key,
+            question=job_info.get("question", ""),
+            message="Lost track of this question (the backend may have restarted). Please ask again.",
+        )
+        st.rerun()
+        return
+
+    job_status = status.get("status")
+
+    if job_status in ("QUEUED", "RUNNING"):
+        st.caption("⏳ AegisOps is reviewing the investigation evidence…")
+        return
+
+    if job_status == "FAILED":
+        _restore_failed_question(
+            report_key, job_key,
+            question=job_info.get("question", ""),
+            message=status.get("error") or "The follow-up question failed.",
+        )
+        st.rerun()
+        return
+
+    # COMPLETED - the question + answer are already persisted server-side
+    # (ask() itself appended the turn); drop the job and let the normal
+    # render path above pick up the new conversation turn via
+    # get_conversation() on the next rerun, exactly as before.
+    st.session_state.pop(job_key, None)
+    st.rerun()
+
+
+def _restore_failed_question(report_key: str, job_key: str, *, question: str, message: str) -> None:
+    """Drops a failed job and puts its question back in a fresh composer
+    widget, so a failure never loses what the user typed - mirrors the
+    old synchronous handler's behavior of simply leaving the box
+    untouched, adapted for the fact the box was already cleared
+    optimistically when the job started (see _start_follow_up_question)."""
+    st.session_state.pop(job_key, None)
+    st.session_state[f"{_FOLLOW_UP_ERROR_KEY}_{report_key}"] = message
+    st.session_state[f"follow_up_question_version_{report_key}"] = (
+        st.session_state.get(f"follow_up_question_version_{report_key}", 0) + 1
+    )
+    st.session_state[_follow_up_input_key(report_key)] = question

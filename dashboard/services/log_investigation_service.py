@@ -10,12 +10,29 @@ server-side), so it goes through a Backend ABC (local/S3 data sources
 have nothing to POST to), never a direct boto3/Gemini call from the
 dashboard itself. See services/CONTRACT.md.
 
+Async (issue #8): triggering a log investigation is a start/poll action,
+exactly like InvestigationService's start_resource_investigation()/
+get_run_status() - the backend's ~90s AWS-logs-fetch + Gemini call runs on
+its own thread server-side, not inside the POST request, so
+start_investigate() returns a job_id almost instantly and
+get_job_status() polls it. This replaced a single blocking investigate()
+call that used to hold the connection open for the full ~90s.
+
 Contract:
 
     POST /investigation/{investigation_id}/logs
       request:  (no body)
-      response: { "investigation_id", "resource_id", "resource_type",
-                  "evidence_package": {...}, "analysis": {...} }
+      response: { "job_id": "...", "status": "QUEUED" }
+
+    GET /investigation/{investigation_id}/logs/jobs/{job_id}
+      response: { "job_id", "status": "QUEUED|RUNNING|COMPLETED|FAILED",
+                  "result": {...} | None,       # present once COMPLETED
+                  "error": "..." | None, "error_status": int | None }
+      "result" (once COMPLETED) is the structured investigation result:
+      { "investigation_id", "resource_id", "resource_type",
+      "evidence_package": {...}, "analysis": {...} }. "error_status"
+      (once FAILED) is the same HTTP status code the old synchronous
+      endpoint used to raise for that condition.
 
     GET /investigation/{investigation_id}/logs
       response: { "investigation_id", "investigated": bool, ... } -
@@ -32,6 +49,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from .config import AppConfig
+from .rest_backend import RestBackendBase
 
 
 class LogInvestigationActionError(Exception):
@@ -43,8 +61,13 @@ class LogInvestigationActionError(Exception):
 
 class LogInvestigationBackend(ABC):
     @abstractmethod
-    def investigate(self, investigation_id: str) -> dict:
-        """Trigger the log investigation. Returns the structured result dict."""
+    def start_investigate(self, investigation_id: str) -> dict:
+        """Start the log investigation. Returns {job_id, status}."""
+
+    @abstractmethod
+    def get_job_status(self, investigation_id: str, job_id: str) -> dict | None:
+        """Poll the job. Returns None if the backend has nothing for this
+        job_id yet."""
 
     @abstractmethod
     def get_results(self, investigation_id: str) -> dict:
@@ -58,8 +81,11 @@ class UnavailableLogInvestigationBackend(LogInvestigationBackend):
 
     _MESSAGE = "Log investigation requires a REST backend. Configure one on the Settings page."
 
-    def investigate(self, investigation_id: str) -> dict:
+    def start_investigate(self, investigation_id: str) -> dict:
         raise LogInvestigationActionError(self._MESSAGE)
+
+    def get_job_status(self, investigation_id: str, job_id: str) -> dict | None:
+        return None
 
     def get_results(self, investigation_id: str) -> dict:
         # Reading a prior result is harmless to no-op when there's no
@@ -68,28 +94,18 @@ class UnavailableLogInvestigationBackend(LogInvestigationBackend):
         return {"investigation_id": investigation_id, "investigated": False}
 
 
-class RestLogInvestigationBackend(LogInvestigationBackend):
+class RestLogInvestigationBackend(LogInvestigationBackend, RestBackendBase):
     """Calls the real backend endpoints."""
 
-    def __init__(self, base_url: str, api_key: str | None = None):
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
-
-    def _headers(self) -> dict:
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        return headers
-
-    def investigate(self, investigation_id: str) -> dict:
+    def start_investigate(self, investigation_id: str) -> dict:
         import requests
 
         url = f"{self._base_url}/investigation/{investigation_id}/logs"
         try:
-            # A log investigation fetches a bounded log window (AWS calls)
-            # AND makes one Gemini call server-side - a generous timeout to
-            # tolerate both without a false failure.
-            response = requests.post(url, headers=self._headers(), timeout=90)
+            # Starting the job is now just a thread spawn server-side, not
+            # the AWS-logs-fetch + Gemini call itself - a short timeout is
+            # enough.
+            response = requests.post(url, headers=self._headers(), timeout=15)
             if response.status_code >= 400:
                 detail = response.json().get("detail") if response.headers.get("content-type", "").startswith("application/json") else response.text
                 raise LogInvestigationActionError(str(detail) if detail else f"Log investigation request failed ({response.status_code}).")
@@ -98,6 +114,19 @@ class RestLogInvestigationBackend(LogInvestigationBackend):
             raise
         except Exception as exc:  # noqa: BLE001 - surface as LogInvestigationActionError to callers
             raise LogInvestigationActionError(f"Failed to POST {url}: {exc}") from exc
+
+    def get_job_status(self, investigation_id: str, job_id: str) -> dict | None:
+        import requests
+
+        url = f"{self._base_url}/investigation/{investigation_id}/logs/jobs/{job_id}"
+        try:
+            response = requests.get(url, headers=self._headers(), timeout=10)
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:  # noqa: BLE001
+            raise LogInvestigationActionError(f"Failed to GET {url}: {exc}") from exc
 
     def get_results(self, investigation_id: str) -> dict:
         import requests
@@ -129,8 +158,11 @@ class LogInvestigationService:
     def is_live(self) -> bool:
         return isinstance(self._backend, RestLogInvestigationBackend)
 
-    def investigate(self, investigation_id: str) -> dict:
-        return self._backend.investigate(investigation_id)
+    def start_investigate(self, investigation_id: str) -> dict:
+        return self._backend.start_investigate(investigation_id)
+
+    def get_job_status(self, investigation_id: str, job_id: str) -> dict | None:
+        return self._backend.get_job_status(investigation_id, job_id)
 
     def get_results(self, investigation_id: str) -> dict:
         return self._backend.get_results(investigation_id)

@@ -9,13 +9,30 @@ so it goes through a Backend ABC (local/S3 data sources have nothing to
 POST to), never a direct boto3/Gemini call from the dashboard itself. See
 services/CONTRACT.md.
 
+Async (issue #8): asking a question is a start/poll action, exactly like
+InvestigationService's start_resource_investigation()/get_run_status() -
+the backend's ~60s Gemini call runs on its own thread server-side, not
+inside the POST request, so start_ask() returns a job_id almost instantly
+and get_ask_status() polls it. This replaced a single blocking ask() call
+that used to hold the connection open for the full ~60s.
+
 Contract:
 
     POST /investigation/{investigation_id}/follow-up
       request:  { "question": "..." }
-      response: { "investigation_id", "question", "answer", "confidence",
-                  "evidence_used": [...], "uncertainties": [...],
-                  "follow_up_needed": bool }
+      response: { "job_id": "...", "status": "QUEUED" }
+
+    GET /investigation/{investigation_id}/follow-up/jobs/{job_id}
+      response: { "job_id", "status": "QUEUED|RUNNING|COMPLETED|FAILED",
+                  "result": {...} | None,       # present once COMPLETED
+                  "error": "..." | None, "error_status": int | None }
+      "result" (once COMPLETED) is the structured answer dict: { "answer",
+      "confidence", "evidence_used": [...], "uncertainties": [...],
+      "follow_up_needed": bool }. "error_status" (once FAILED) is the same
+      HTTP status code the old synchronous endpoint used to raise for that
+      condition (404 not found, 409 superseded, 400 bad question, 503
+      Gemini unavailable), so existing status-code-based handling upstream
+      still applies.
 
     GET /investigation/{investigation_id}/follow-up
       response: { "investigation_id", "conversation": [ {role, content,
@@ -30,6 +47,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from .config import AppConfig
+from .rest_backend import RestBackendBase
 
 
 class FollowUpActionError(Exception):
@@ -41,8 +59,13 @@ class FollowUpActionError(Exception):
 
 class FollowUpBackend(ABC):
     @abstractmethod
-    def ask(self, investigation_id: str, question: str) -> dict:
-        """Ask a follow-up question. Returns the structured answer dict."""
+    def start_ask(self, investigation_id: str, question: str) -> dict:
+        """Start asking a follow-up question. Returns {job_id, status}."""
+
+    @abstractmethod
+    def get_ask_status(self, investigation_id: str, job_id: str) -> dict | None:
+        """Poll a question's job. Returns None if the backend has nothing
+        for this job_id yet."""
 
     @abstractmethod
     def get_conversation(self, investigation_id: str) -> dict:
@@ -55,8 +78,11 @@ class UnavailableFollowUpBackend(FollowUpBackend):
 
     _MESSAGE = "Follow-up questions require a REST backend. Configure one on the Settings page."
 
-    def ask(self, investigation_id: str, question: str) -> dict:
+    def start_ask(self, investigation_id: str, question: str) -> dict:
         raise FollowUpActionError(self._MESSAGE)
+
+    def get_ask_status(self, investigation_id: str, job_id: str) -> dict | None:
+        return None
 
     def get_conversation(self, investigation_id: str) -> dict:
         # Reading conversation history is harmless to no-op when there's
@@ -65,29 +91,17 @@ class UnavailableFollowUpBackend(FollowUpBackend):
         return {"investigation_id": investigation_id, "conversation": []}
 
 
-class RestFollowUpBackend(FollowUpBackend):
+class RestFollowUpBackend(FollowUpBackend, RestBackendBase):
     """Calls the real backend endpoints."""
 
-    def __init__(self, base_url: str, api_key: str | None = None):
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
-
-    def _headers(self) -> dict:
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        return headers
-
-    def ask(self, investigation_id: str, question: str) -> dict:
+    def start_ask(self, investigation_id: str, question: str) -> dict:
         import requests
 
         url = f"{self._base_url}/investigation/{investigation_id}/follow-up"
         try:
-            # A follow-up question makes one Gemini call server-side -
-            # generous enough timeout to tolerate normal LLM latency
-            # without a false failure, matching the same order of
-            # magnitude as the Cost Explorer refresh call.
-            response = requests.post(url, json={"question": question}, headers=self._headers(), timeout=60)
+            # Starting the job is now just a thread spawn server-side, not
+            # the Gemini call itself - a short timeout is enough.
+            response = requests.post(url, json={"question": question}, headers=self._headers(), timeout=15)
             if response.status_code >= 400:
                 detail = response.json().get("detail") if response.headers.get("content-type", "").startswith("application/json") else response.text
                 raise FollowUpActionError(str(detail) if detail else f"Follow-up request failed ({response.status_code}).")
@@ -96,6 +110,19 @@ class RestFollowUpBackend(FollowUpBackend):
             raise
         except Exception as exc:  # noqa: BLE001 - surface as FollowUpActionError to callers
             raise FollowUpActionError(f"Failed to POST {url}: {exc}") from exc
+
+    def get_ask_status(self, investigation_id: str, job_id: str) -> dict | None:
+        import requests
+
+        url = f"{self._base_url}/investigation/{investigation_id}/follow-up/jobs/{job_id}"
+        try:
+            response = requests.get(url, headers=self._headers(), timeout=10)
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:  # noqa: BLE001
+            raise FollowUpActionError(f"Failed to GET {url}: {exc}") from exc
 
     def get_conversation(self, investigation_id: str) -> dict:
         import requests
@@ -127,8 +154,11 @@ class FollowUpService:
     def is_live(self) -> bool:
         return isinstance(self._backend, RestFollowUpBackend)
 
-    def ask(self, investigation_id: str, question: str) -> dict:
-        return self._backend.ask(investigation_id, question)
+    def start_ask(self, investigation_id: str, question: str) -> dict:
+        return self._backend.start_ask(investigation_id, question)
+
+    def get_ask_status(self, investigation_id: str, job_id: str) -> dict | None:
+        return self._backend.get_ask_status(investigation_id, job_id)
 
     def get_conversation(self, investigation_id: str) -> dict:
         return self._backend.get_conversation(investigation_id)

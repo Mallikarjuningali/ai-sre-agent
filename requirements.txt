@@ -1,5 +1,23 @@
 # ==========================================================
 # AI SRE Agent Requirements
+#
+# This file is for the API/collector/analyzer process only
+# (ai-sre-api.service - uvicorn api.app:app), which runs from its own
+# .venv. The dashboard (ai-sre-dashboard.service) runs from a SEPARATE
+# venv (dashboard/.venv) with its own dashboard/requirements.txt - the
+# two processes never share a Python environment, so streamlit/plotly/
+# pandas/python-dotenv/requests/watchdog, which only dashboard/ code
+# imports, do not belong here (issue #11).
+#
+# Regenerated from `pip freeze` against this process's actual, working
+# .venv, then pruned to packages this process's own code (collector/,
+# analyzer/, context/, api/, llm/, utils/, config/, main.py,
+# list_models.py) genuinely imports - confirmed by grepping every
+# top-level `import`/`from` in that code. Anything below that is a
+# dependency of one of these rather than something imported directly
+# (botocore/s3transfer for boto3; pydantic for fastapi, but also
+# imported directly by api/app.py) stays pinned for full
+# reproducibility, matching what pip freeze actually resolved.
 # ==========================================================
 
 # AWS SDK
@@ -7,53 +25,12 @@ boto3==1.40.72
 botocore==1.40.72
 s3transfer==0.14.0
 
-# Google Gemini
-google-genai
+# Google Gemini (llm/llm_engine.py, list_models.py import `from google import
+# genai` directly - pinned, not left floating, since the LLM engine depends
+# on a specific google-genai API surface)
+google-genai==3.12.0
 
 # Web API
 fastapi==0.115.6
 uvicorn==0.34.0
-
-# Dashboard
-# streamlit is pinned (not left floating) and MUST match dashboard/requirements.txt
-# exactly. Streamlit ships its compiled frontend JS bundle inside the
-# `streamlit` package itself, with content-hashed chunk filenames
-# (e.g. static/js/DateInput.<hash>.js) that differ between versions. If
-# this file and dashboard/requirements.txt ever specify different
-# versions, whichever gets installed last silently wins in a shared
-# environment - a browser tab that loaded index.html against one
-# version's hashed bundle then gets served a DIFFERENT version's static
-# folder by the now-mismatched running server, and its next dynamic
-# import() for an old chunk hash 404s with exactly
-# "Failed to fetch dynamically imported module: .../DateInput....js".
-# Confirmed as the real, reproducible cause here: this file previously
-# left streamlit unpinned (floating to whatever was newest at install
-# time - resolved to 1.50.0 in this environment) while
-# dashboard/requirements.txt pinned 1.60.0 - two disagreeing sources of
-# truth for the same package in the same repo. Keep both files in sync
-# on every future Streamlit version bump.
-streamlit==1.60.0
-plotly
-pandas
-
-# HTTP Client
-requests==2.32.5
-
-# Configuration
-python-dotenv
-
-# JSON Schema Validation
-jsonschema==4.19.2
-
-# YAML Support
-PyYAML==6.0.3
-
-# Rich CLI Logging
-rich==13.9.4
-
-# File Watcher (Streamlit)
-watchdog
-
-# Utilities
-typing_extensions==4.15.0
-python-dateutil==2.9.0
+pydantic==2.13.5

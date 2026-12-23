@@ -13,9 +13,6 @@ An intelligent observability platform that automatically collects AWS infrastruc
 ![Google Gemini](https://img.shields.io/badge/Google-Gemini-4285F4?style=for-the-badge&logo=google&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?style=for-the-badge&logo=fastapi&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-Dashboard-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-Containerized-2496ED?style=for-the-badge&logo=docker&logoColor=white)
-![Grafana](https://img.shields.io/badge/Grafana-Monitoring-F46800?style=for-the-badge&logo=grafana&logoColor=white)
-![Prometheus](https://img.shields.io/badge/Prometheus-Metrics-E6522C?style=for-the-badge&logo=prometheus&logoColor=white)
 
 </div>
 
@@ -69,7 +66,6 @@ The project follows a modular architecture, making it easy to extend with additi
 **Platform**
 - 🌐 FastAPI backend exposing both pipelines over HTTP (start/poll investigations, ask follow-up questions, trigger log investigations, refresh cost data, read published dashboard feeds)
 - 📉 Streamlit dashboard — Overview, Investigation, Investigation Report, Execution History, Analytics, Cost Explorer, and Settings pages
-- 🐳 Docker-based monitoring stack with Prometheus, Grafana, Loki, and Promtail
 
 ---
 
@@ -173,14 +169,12 @@ ai-sre-agent/
 ├── context/           # AI context generation (infra + Cost Explorer + Log Evidence Builder)
 ├── dashboard/         # Streamlit dashboard (pages, components, services)
 ├── llm/               # Gemini integration (prompt builders + sanitizers, infra + Cost Explorer + Follow-Up + Log Investigation)
-├── monitoring/        # Prometheus, Grafana, Loki & Promtail
 ├── utils/             # Shared utilities (writers, dashboard export, logging, archiving)
 ├── correlator/        # Correlation engine (currently unused/not wired in)
 ├── notifier/          # Reserved for future notification services (empty placeholder)
 ├── sanitizer/          # Reserved top-level placeholder (active sanitizers live under llm/)
 ├── docs/              # Project documentation
 ├── main.py            # CLI entry point (infra pipeline, one-shot run)
-├── docker-compose.yml # Monitoring stack
 ├── requirements.txt   # Python dependencies
 └── README.md
 ```
@@ -416,10 +410,6 @@ output/logs/
 | Backend API | FastAPI + Uvicorn |
 | Dashboard | Streamlit + Plotly |
 | Monitoring | Amazon CloudWatch, AWS Cost Explorer |
-| Log Aggregation | Loki |
-| Metrics | Prometheus |
-| Visualization | Grafana |
-| Containerization | Docker & Docker Compose |
 | Version Control | Git & GitHub |
 
 ---
@@ -498,8 +488,6 @@ Before running the AI SRE Agent, ensure the following software and services are 
 | Requirement | Version |
 |------------|---------|
 | Python | 3.11 or above |
-| Docker | Latest |
-| Docker Compose | Latest |
 | AWS Account | Active, with Cost Explorer enabled if using that feature |
 | Google Gemini API Key | Required |
 | Git | Latest |
@@ -544,38 +532,6 @@ venv\Scripts\activate
 pip install --upgrade pip
 
 pip install -r requirements.txt
-```
-
----
-
-# 📦 Install Docker Monitoring Stack
-
-The project includes a monitoring stack consisting of:
-
-- Prometheus
-- Grafana
-- Loki
-- Promtail
-
-Start all monitoring services:
-
-```bash
-docker compose up -d
-```
-
-Verify containers:
-
-```bash
-docker ps
-```
-
-Expected containers:
-
-```
-grafana
-prometheus
-loki
-promtail
 ```
 
 ---
@@ -941,7 +897,6 @@ A Streamlit-based dashboard is fully implemented, providing a centralized interf
 - Gross Cost / Credits / Net Cost data model with service & region credit attribution
 - AWS Cost Anomaly Detection integration, including correct handling of AWS's rolling supported detection window (partial/unsupported ranges never reported as "no anomalies")
 - Streamlit Dashboard (Overview, Investigation, Investigation Report, Execution History, Analytics, Cost Explorer, Settings)
-- Docker Monitoring Stack
 - GitHub Repository
 
 ---
@@ -976,7 +931,6 @@ A Streamlit-based dashboard is fully implemented, providing a centralized interf
 
 - Live CloudWatch Metrics
 - Custom Dashboards
-- Grafana Integration
 - Alert Correlation
 - Trend Analysis
 
@@ -1050,6 +1004,6 @@ If you found this project useful:
 
 If you like this project, consider giving it a ⭐ on GitHub.
 
-Made with ❤️ using Python, AWS, Google Gemini, Docker, and Open Source Technologies.
+Made with ❤️ using Python, AWS, Google Gemini, and Open Source Technologies.
 
 </div>

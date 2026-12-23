@@ -39,6 +39,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from .config import AppConfig
+from .rest_backend import RestBackendBase
 
 
 class InvestigationActionError(Exception):
@@ -74,18 +75,8 @@ class UnavailableInvestigationBackend(InvestigationBackend):
         return None
 
 
-class RestInvestigationBackend(InvestigationBackend):
+class RestInvestigationBackend(InvestigationBackend, RestBackendBase):
     """Calls the real backend endpoints. Ready to use the moment a backend exists."""
-
-    def __init__(self, base_url: str, api_key: str | None = None):
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
-
-    def _headers(self) -> dict:
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        return headers
 
     def _post(self, path: str, payload: dict) -> dict:
         import requests

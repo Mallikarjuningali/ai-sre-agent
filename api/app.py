@@ -49,16 +49,10 @@ from api.resource_discovery import discover_resources
 from api.follow_up_manager import (
     FollowUpManager,
     InvestigationNotFoundError,
-    InvestigationSupersededError,
-    InvalidQuestionError,
-    FollowUpUnavailableError,
 )
 from api.log_investigation_manager import (
     LogInvestigationManager,
     LogInvestigationNotFoundError,
-    LogInvestigationSupersededError,
-    LogInvestigationUnsupportedResourceError,
-    LogInvestigationUnavailableError,
 )
 from utils.dashboard_export import FEED_DIR, build_resources_json, load_current_contexts
 from utils.cost_dashboard_export import FEED_DIR as COST_FEED_DIR
@@ -155,17 +149,30 @@ def ask_follow_up_question(investigation_id: str, payload: FollowUpQuestionReque
     builds this from values it already has when rendering a completed
     report (see report_viewer.py). Never collects new AWS telemetry;
     only reads the existing report/context for that resource and asks
-    Gemini about them - see api/follow_up_manager.py."""
-    try:
-        return follow_up_manager.ask(investigation_id, payload.question)
-    except InvestigationNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except InvestigationSupersededError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    except InvalidQuestionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except FollowUpUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+    Gemini about them - see api/follow_up_manager.py.
+
+    Async (issue #8): the actual ~60s Gemini call runs on its own thread,
+    not inside this request - returns {job_id, status: "QUEUED"}
+    immediately, freeing the Starlette threadpool thread instantly
+    instead of holding it for the full call. Poll
+    GET /investigation/{investigation_id}/follow-up/jobs/{job_id}."""
+    return follow_up_manager.start_ask(investigation_id, payload.question)
+
+
+@app.get("/investigation/{investigation_id}/follow-up/jobs/{job_id}")
+def get_follow_up_job(investigation_id: str, job_id: str):
+    """Poll target for the job POST .../follow-up started. Always 200
+    with a status field (QUEUED/RUNNING/COMPLETED/FAILED) while the
+    job_id is known, mirroring GET /investigation/status/{run_id}'s own
+    convention of surfacing FAILED as data, not as an HTTP error - only
+    an unrecognized job_id (never issued, or the process restarted) is a
+    404. A FAILED job's error_status is the exact code ask() itself would
+    have raised, so the dashboard's existing per-status-code handling
+    still applies unchanged."""
+    job = follow_up_manager.get_job_status(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job_id")
+    return job
 
 
 @app.get("/investigation/{investigation_id}/follow-up")
@@ -186,23 +193,24 @@ def investigate_logs(investigation_id: str):
     above). Never collects new AWS telemetry for the normal RCA pipeline;
     only reads the existing report/context, then fetches a bounded log
     window on demand - see api/log_investigation_manager.py. Only ever
-    called when a user explicitly clicks "Investigate Logs"."""
-    try:
-        return log_investigation_manager.investigate(investigation_id)
-    except LogInvestigationNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except LogInvestigationSupersededError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    except LogInvestigationUnsupportedResourceError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except LogInvestigationUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
-    except Exception as exc:
-        # A genuine AWS API failure while discovering/fetching logs -
-        # distinct from every typed condition above, and from Gemini
-        # unavailability - reported as an upstream failure, matching
-        # GET /investigation/resources' own AWS-failure mapping.
-        raise HTTPException(status_code=502, detail=f"Log investigation failed: {exc}")
+    called when a user explicitly clicks "Investigate Logs".
+
+    Async (issue #8): the actual ~90s AWS-logs-fetch + Gemini call runs
+    on its own thread, not inside this request - returns {job_id,
+    status: "QUEUED"} immediately. Poll
+    GET /investigation/{investigation_id}/logs/jobs/{job_id}."""
+    return log_investigation_manager.start_investigate(investigation_id)
+
+
+@app.get("/investigation/{investigation_id}/logs/jobs/{job_id}")
+def get_log_investigation_job(investigation_id: str, job_id: str):
+    """Poll target for the job POST .../logs started - same
+    always-200-while-known, error_status-carries-the-real-code
+    convention as GET .../follow-up/jobs/{job_id} above."""
+    job = log_investigation_manager.get_job_status(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job_id")
+    return job
 
 
 @app.get("/investigation/{investigation_id}/logs")

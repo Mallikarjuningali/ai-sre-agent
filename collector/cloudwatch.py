@@ -38,7 +38,7 @@ Requirements
 # =========================================================
 import json
 
-from datetime import datetime, timedelta, UTC
+from datetime import datetime, UTC
 
 from utils.writer import write_json
 from utils.aws_clients import (
@@ -46,7 +46,7 @@ from utils.aws_clients import (
     get_ec2_client
 )
 from utils.logger import get_logger
-from utils.metric_stats import build_metric_payload
+from utils.metric_stats import build_metric_payload, fetch_metric_datapoints, fetch_metric_stats
 from utils.alarm_lookup import AlarmLookup
 from config.settings import METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
 # =========================================================
@@ -81,35 +81,18 @@ def get_metric_datapoints(
     the compact telemetry payload built from it (get_metric_stats, below)
     is ever persisted, exactly like every other collector value in
     output/raw/.
+
+    Shared implementation (issue #14): see utils/metric_stats.py's
+    fetch_metric_datapoints() - this used to be its own copy that caught
+    and discarded the CloudWatch exception with no logging at all,
+    unlike alb.py's/autoscaling.py's own copies (which both log it); a
+    failed call here used to fail completely silently.
     """
 
-    try:
-        end_time = datetime.now(UTC)
-        start_time = end_time - timedelta(minutes=METRIC_TREND_LOOKBACK_MINUTES)
-
-        response = cloudwatch.get_metric_statistics(
-
-            Namespace=namespace,
-
-            MetricName=metric_name,
-
-            Dimensions=dimensions,
-
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=METRIC_TREND_PERIOD_SECONDS,
-            Statistics=[statistic]
-
-        )
-
-        return [
-            {"timestamp": point["Timestamp"], "value": point[statistic]}
-            for point in response["Datapoints"]
-        ]
-
-    except Exception:
-
-        return []
+    return fetch_metric_datapoints(
+        cloudwatch, namespace, metric_name, dimensions, statistic,
+        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+    )
 
 
 def get_metric_stats(
@@ -123,40 +106,21 @@ def get_metric_stats(
     """
     One CloudWatch call -> (latest_value, telemetry_payload).
 
-    latest_value is a plain rounded number (or None) - kept only for the
-    existing snapshot fields (CPU/Memory/... on the raw record) that
-    dashboard_export.py's telemetry reading already depends on. It is
-    derived here directly from the same datapoints, not computed by
-    build_metric_payload(), which returns {"U", "TH", "H"} only - no
-    interpreted or derived values, not even "latest".
-
-    TH is never hardcoded: alarm_lookup.find_threshold() is queried with
-    this exact same namespace/metric_name/dimensions - the identical
-    triple used to fetch the datapoints above - and only returns a value
-    when a real CloudWatch Alarm matches it. No match means no TH.
+    Shared implementation (issue #14): see utils/metric_stats.py's
+    fetch_metric_stats(). TH is never hardcoded: alarm_lookup.
+    find_threshold() is queried with this exact same namespace/
+    metric_name/dimensions used to fetch the datapoints, and only
+    returns a value when a real CloudWatch Alarm matches it.
 
     Both latest/payload are None/None when there was no data in the
-    window (e.g. CloudWatch Agent not installed) - callers should degrade
-    gracefully, not fabricate a value.
+    window (e.g. CloudWatch Agent not installed) - callers should
+    degrade gracefully, not fabricate a value.
     """
 
-    datapoints = get_metric_datapoints(namespace, metric_name, dimensions, statistic)
-
-    if not datapoints:
-        return None, None
-
-    latest_point = max(datapoints, key=lambda point: point["timestamp"])
-
-    threshold = alarm_lookup.find_threshold(namespace, metric_name, dimensions)
-
-    payload = build_metric_payload(
-        datapoints,
-        unit=unit,
-        threshold_value=threshold["V"] if threshold else None,
-        threshold_operator=threshold["OP"] if threshold else None,
+    return fetch_metric_stats(
+        cloudwatch, namespace, metric_name, dimensions, alarm_lookup, statistic, unit,
+        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
     )
-
-    return round(latest_point["value"], 2), payload
 
 
 # =========================================================
@@ -166,53 +130,60 @@ def get_metric_stats(
 def get_instances():
     """
     Returns all EC2 instances.
-    """
 
-    response = ec2.describe_instances()
+    Paginates (issue #9): a single describe_instances() call returns at
+    most ~1000 instances and silently truncates past that, with no error
+    and no indication anything was missed - a fleet that grows past the
+    page size would just quietly stop being fully investigated.
+    """
 
     instances = []
 
-    for reservation in response["Reservations"]:
+    paginator = ec2.get_paginator("describe_instances")
 
-        for instance in reservation["Instances"]:
+    for page in paginator.paginate():
 
-            instance_id = instance["InstanceId"]
+        for reservation in page["Reservations"]:
 
-            state = instance["State"]["Name"]
+            for instance in reservation["Instances"]:
 
-            private_ip = instance.get(
-                "PrivateIpAddress",
-                "N/A"
-            )
+                instance_id = instance["InstanceId"]
 
-            public_ip = instance.get(
-                "PublicIpAddress",
-                "N/A"
-            )
+                state = instance["State"]["Name"]
 
-            instance_name = "No Name"
+                private_ip = instance.get(
+                    "PrivateIpAddress",
+                    "N/A"
+                )
 
-            if "Tags" in instance:
+                public_ip = instance.get(
+                    "PublicIpAddress",
+                    "N/A"
+                )
 
-                for tag in instance["Tags"]:
+                instance_name = "No Name"
 
-                    if tag["Key"] == "Name":
+                if "Tags" in instance:
 
-                        instance_name = tag["Value"]
+                    for tag in instance["Tags"]:
 
-            instances.append({
+                        if tag["Key"] == "Name":
 
-                "Name": instance_name,
+                            instance_name = tag["Value"]
 
-                "InstanceId": instance_id,
+                instances.append({
 
-                "State": state,
+                    "Name": instance_name,
 
-                "PrivateIP": private_ip,
+                    "InstanceId": instance_id,
 
-                "PublicIP": public_ip
+                    "State": state,
 
-            })
+                    "PrivateIP": private_ip,
+
+                    "PublicIP": public_ip
+
+                })
 
     return instances
 
@@ -510,7 +481,21 @@ def collect_instance_metrics(instance, alarm_lookup):
 # Collect Entire CloudWatch Inventory
 # =========================================================
 
-def collect_cloudwatch_data(alarm_lookup):
+def collect_cloudwatch_data(alarm_lookup, resource_id=None):
+    """
+    resource_id (issue #10): when given (a single-resource investigation
+    - see api/investigation_manager.py::_execute_resource), every
+    instance other than resource_id gets an identity-only skeleton entry
+    instead of the usual 6 CloudWatch calls (CPU/Memory/Disk/NetworkIn/
+    NetworkOut/StatusCheck) - a single-resource investigation used to
+    pay the full fleet's CloudWatch bill even though only one instance
+    was ever going to be analyzed. The skeleton still carries enough
+    identity for context_builder.py's resource index / stale-context-file
+    pruning (ContextBuilder.run_for_resource()'s docstring) to keep
+    working exactly as before; that method only ever saves the one
+    target resource's context anyway, so the other instances' None
+    metrics are never read by anything downstream of this run.
+    """
 
     data = {
 
@@ -525,6 +510,23 @@ def collect_cloudwatch_data(alarm_lookup):
     instances = get_instances()
 
     for instance in instances:
+
+        if resource_id is not None and instance["InstanceId"] != resource_id:
+            data["Instances"].append({
+                "Name": instance["Name"],
+                "InstanceId": instance["InstanceId"],
+                "State": instance["State"],
+                "PrivateIP": instance["PrivateIP"],
+                "PublicIP": instance["PublicIP"],
+                "CPU": None,
+                "Memory": None,
+                "Disk": None,
+                "NetworkIn": None,
+                "NetworkOut": None,
+                "StatusCheck": None,
+                "MetricTrends": {},
+            })
+            continue
 
         metrics = collect_instance_metrics(instance, alarm_lookup)
 
@@ -610,16 +612,25 @@ def save_json(data):
 # Main Function
 # =========================================================
 
-def main():
+def main(alarm_lookup=None, resource_id=None):
 
     print("\nCollecting CloudWatch metrics...\n")
 
-    # One describe_alarms() call for this entire run - every metric below
-    # looks its threshold up against this same in-memory index instead of
-    # querying CloudWatch Alarms per metric.
-    alarm_lookup = AlarmLookup(cloudwatch)
+    # One describe_alarms() call for this entire investigation run,
+    # shared across cloudwatch/alb/autoscaling (issue #10) - each of the
+    # three collectors used to build its own AlarmLookup, fetching the
+    # SAME account-wide alarm list 3 times per run despite each one's
+    # own docstring claiming "once per run" (true only in isolation).
+    # api/investigation_manager.py and main.py now build one and pass it
+    # to all three; alarm_lookup=None (standalone/direct script use)
+    # falls back to building it here, same as before.
+    if alarm_lookup is None:
+        alarm_lookup = AlarmLookup(cloudwatch)
 
-    data = collect_cloudwatch_data(alarm_lookup)
+    # resource_id (issue #10): forwarded to collect_cloudwatch_data() -
+    # see its own docstring for why this scopes the expensive per-
+    # instance metric calls down to just this one instance.
+    data = collect_cloudwatch_data(alarm_lookup, resource_id=resource_id)
 
     print_report(data)
 

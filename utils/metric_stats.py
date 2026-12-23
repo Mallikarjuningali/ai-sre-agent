@@ -23,6 +23,7 @@ Purpose:
 =========================================================
 """
 
+from datetime import datetime, timedelta, UTC
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -68,3 +69,122 @@ def build_metric_payload(datapoints, unit, threshold_value=None, threshold_opera
     ]
 
     return payload
+
+
+# =========================================================
+# Shared CloudWatch Fetch (issue #14)
+# =========================================================
+# collector/cloudwatch.py, collector/alb.py and collector/autoscaling.py
+# each carried their own copy of a get_metric_datapoints()/
+# get_metric_stats() pair, identical in structure but already drifting:
+# cloudwatch.py's own copy caught and discarded the CloudWatch exception
+# with NO logging at all, unlike alb.py's/autoscaling.py's (which both
+# log it) - a failed CloudWatch call for an EC2 instance's trend data
+# used to fail completely silently, with no record anywhere that
+# anything had gone wrong. The three collectors keep their own module-
+# level boto3 CloudWatch client and their own public
+# get_metric_datapoints()/get_metric_stats() names/signatures (alb.py
+# and cloudwatch.py take namespace+dimensions directly; autoscaling.py
+# wraps these with its own ASG-specific (metric_name, asg_name)
+# signature) - only the actual fetch/format logic moves here.
+
+
+def fetch_metric_datapoints(
+    cloudwatch_client,
+    namespace,
+    metric_name,
+    dimensions,
+    statistic,
+    lookback_minutes,
+    period_seconds,
+    logger=None,
+):
+    """One CloudWatch get_metric_statistics() call -> a list of
+    {"timestamp": datetime, "value": float} over the trailing
+    lookback_minutes window at period_seconds granularity.
+
+    Returns [] on any failure (logged via `logger` if given - never
+    silently) or when the call succeeds with no datapoints in the
+    window. Either way, [] means "no usable datapoints" to callers;
+    fetch_metric_stats() below is where None-vs-confirmed-value
+    actually gets decided.
+    """
+
+    try:
+        end_time = datetime.now(UTC)
+        start_time = end_time - timedelta(minutes=lookback_minutes)
+
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace=namespace,
+            MetricName=metric_name,
+            Dimensions=dimensions,
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=period_seconds,
+            Statistics=[statistic],
+        )
+
+        return [
+            {"timestamp": point["Timestamp"], "value": point[statistic]}
+            for point in response["Datapoints"]
+        ]
+
+    except Exception as exc:
+
+        if logger is not None:
+            logger.error(f"{metric_name}: {exc}")
+
+        return []
+
+
+def fetch_metric_stats(
+    cloudwatch_client,
+    namespace,
+    metric_name,
+    dimensions,
+    alarm_lookup,
+    statistic,
+    unit,
+    lookback_minutes,
+    period_seconds,
+    logger=None,
+    round_digits=2,
+):
+    """One CloudWatch call -> (latest_value, telemetry_payload).
+
+    latest_value is a plain rounded number (or None) - kept only for
+    the existing snapshot fields the raw record and dashboard_export.py
+    already depend on. build_metric_payload() returns {"U", "TH", "H"}
+    only - no interpreted or derived values, not even "latest".
+
+    TH is never hardcoded: alarm_lookup.find_threshold() is queried
+    with this exact same namespace/metric_name/dimensions used to fetch
+    the datapoints, and only returns a value when a real CloudWatch
+    Alarm matches it.
+
+    Both are None/None when there was no data in the window (whether
+    from a real exception or a genuinely empty response) - callers
+    should degrade gracefully, never fabricate a value.
+    """
+
+    datapoints = fetch_metric_datapoints(
+        cloudwatch_client, namespace, metric_name, dimensions, statistic,
+        lookback_minutes, period_seconds, logger=logger,
+    )
+
+    if not datapoints:
+        return None, None
+
+    latest_point = max(datapoints, key=lambda point: point["timestamp"])
+
+    threshold = alarm_lookup.find_threshold(namespace, metric_name, dimensions)
+
+    payload = build_metric_payload(
+        datapoints,
+        unit=unit,
+        threshold_value=threshold["V"] if threshold else None,
+        threshold_operator=threshold["OP"] if threshold else None,
+        round_digits=round_digits,
+    )
+
+    return round(latest_point["value"], round_digits), payload

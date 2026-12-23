@@ -1,4 +1,19 @@
+# This process (ai-sre-dashboard.service) runs from its own, separate
+# venv (dashboard/.venv) - never shares a Python environment with the
+# API process (../requirements.txt). streamlit's version here MUST
+# match the comment in ../requirements.txt's history if it ever comes
+# back - see that file for why (content-hashed static JS bundle
+# mismatch). Regenerated from `pip freeze` against this process's
+# actual, working venv, then pruned to packages this process's own
+# code (dashboard/) genuinely imports (issue #11) - requests/
+# python-dotenv/watchdog were previously missing here entirely despite
+# being required for the dashboard to start (requests for every
+# services/*.py REST call to the API, python-dotenv for services/
+# config.py's load_dotenv(), watchdog for Streamlit's own file-watcher).
 streamlit==1.60.0
 pandas==3.0.5
 plotly==6.9.0
 boto3==1.43.63
+requests==2.34.2
+python-dotenv==1.2.4
+watchdog==6.0.0

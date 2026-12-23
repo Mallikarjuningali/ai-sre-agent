@@ -24,10 +24,6 @@ logs/
 # ==========================================
 output/
 
-# ==========================================
-# Grafana
-# ==========================================
-monitoring/grafana/data/
 
 # ==========================================
 # Streamlit
@@ -63,6 +59,20 @@ dashboard/assets/config/settings.json
 # Deployment / Account-Specific
 # ==========================================
 ai-sre-agent-policy.json
+
+# ==========================================
+# Large Media (issue #15) - this project has no
+# legitimate reason to track images/archives in git
+# ==========================================
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.zip
+*.tar
+*.tar.gz
+*.pdf
 
 # ==========================================
 # Python Cache

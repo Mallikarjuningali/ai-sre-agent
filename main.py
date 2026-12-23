@@ -23,9 +23,23 @@ from collector.cloudtrail import main as cloudtrail_collector
 
 from analyzer.analyzer import Analyzer
 
+from utils.alarm_lookup import AlarmLookup
+from utils.aws_clients import get_cloudwatch_client
 from utils.logger import get_logger
 
 logger = get_logger("Main")
+
+
+def _run_collector_isolated(name, collector_main, *args, **kwargs):
+    """Isolates one collector's failure from the rest (issue #9) - see
+    api/investigation_manager.py::InvestigationManager._run_collector_
+    isolated() for the full rationale; duplicated here in plain-function
+    form since this module has no class to hang a shared method off."""
+    try:
+        collector_main(*args, **kwargs)
+    except Exception as exc:
+        logger.error(f"{name} collector failed - continuing with the others")
+        logger.exception(exc)
 
 
 def run_collectors():
@@ -34,13 +48,19 @@ def run_collectors():
     logger.info("Running AWS Collectors")
     logger.info("====================================================")
 
-    cloudwatch_collector()
+    # One describe_alarms() call for this entire run, shared across
+    # cloudwatch/alb/autoscaling (issue #10) - see
+    # api/investigation_manager.py::InvestigationManager.
+    # _shared_alarm_lookup() for the full rationale.
+    alarm_lookup = AlarmLookup(get_cloudwatch_client())
 
-    alb_collector()
+    _run_collector_isolated("cloudwatch", cloudwatch_collector, alarm_lookup=alarm_lookup)
 
-    autoscaling_collector()
+    _run_collector_isolated("alb", alb_collector, alarm_lookup=alarm_lookup)
 
-    cloudtrail_collector()
+    _run_collector_isolated("autoscaling", autoscaling_collector, alarm_lookup=alarm_lookup)
+
+    _run_collector_isolated("cloudtrail", cloudtrail_collector)
 
     logger.info("====================================================")
     logger.info("Collectors Completed Successfully")

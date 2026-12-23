@@ -16,6 +16,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from .config import AppConfig
+from .rest_backend import RestBackendBase
 
 
 class ResourceDiscoveryActionError(Exception):
@@ -39,18 +40,8 @@ class UnavailableResourceDiscoveryBackend(ResourceDiscoveryBackend):
         raise ResourceDiscoveryActionError(self._MESSAGE)
 
 
-class RestResourceDiscoveryBackend(ResourceDiscoveryBackend):
+class RestResourceDiscoveryBackend(ResourceDiscoveryBackend, RestBackendBase):
     """Calls the real backend endpoint."""
-
-    def __init__(self, base_url: str, api_key: str | None = None):
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
-
-    def _headers(self) -> dict:
-        headers = {"Accept": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        return headers
 
     def discover(self) -> dict:
         import requests
@@ -60,7 +51,10 @@ class RestResourceDiscoveryBackend(ResourceDiscoveryBackend):
             # Three lightweight, non-metric AWS describe calls (EC2/ELBv2/
             # AutoScaling) - fast, but generous enough of a timeout to
             # tolerate a slow region/account without a false failure.
-            response = requests.get(url, headers=self._headers(), timeout=30)
+            # GET-only, no request body - no Content-Type header needed
+            # (this is the one RestXBackend whose _headers() genuinely
+            # differs from the rest; see RestBackendBase's docstring).
+            response = requests.get(url, headers=self._headers(include_content_type=False), timeout=30)
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, dict) else {}

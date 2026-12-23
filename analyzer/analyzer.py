@@ -83,6 +83,22 @@ def _resource_eligibility(context):
     return state in ELIGIBLE_STATES, state or "unknown"
 
 
+def _invalid_report(max_retries, last_error, last_raw_response):
+    """What gets saved when every attempt either raised or returned
+    unparsable JSON (issue #6) - explicitly flagged as failed rather than
+    silently saved as if it were a real report. Deliberately has none of
+    summary/root_cause/severity, so every existing downstream consumer
+    that already guards on those (api/follow_up_manager.py's
+    InvestigationNotFoundError check, api/log_investigation_manager.py's
+    identical check) correctly treats it as "no completed RCA yet"
+    without needing to know about this new shape at all."""
+    return {
+        "analysis_failed": True,
+        "error": f"Gemini did not return a valid analysis after {max_retries} attempt(s): {last_error}",
+        "raw_response": last_raw_response,
+    }
+
+
 class Analyzer:
 
     def __init__(self):
@@ -91,6 +107,44 @@ class Analyzer:
         self.prompt = PromptBuilder()
         self.llm = LLMEngine()
         self.report = ReportWriter()
+
+    def _analyze_with_retries(self, prompt, instance_id, max_retries=MAX_RETRIES, initial_delay=INITIAL_RETRY_DELAY):
+        """Shared by run() and run_all() (issue #6 - they used to have
+        asymmetric retry policies: run_all() retried a raw call failure
+        up to MAX_RETRIES times with exponential backoff, run() never
+        retried at all; and BOTH silently treated an unparsable Gemini
+        response as if it were a successful, valid report instead of
+        retrying or flagging it. Here, a JSON parse failure is treated
+        exactly like a raw call exception - another reason to retry, not
+        a result to accept.
+
+        Returns (report: dict, succeeded: bool, retry_count: int)."""
+        delay = initial_delay
+        last_error = None
+        last_raw_response = None
+        retry_count = 0
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                logger.info(f"Analyzing {instance_id} (Attempt {attempt}/{max_retries})")
+                response = self.llm.analyze(prompt)
+                last_raw_response = response
+                report = json.loads(response)
+            except Exception as exc:
+                last_error = exc
+                logger.error(f"Attempt {attempt}/{max_retries} failed for {instance_id}")
+                logger.exception(exc)
+                retry_count += 1
+                if attempt < max_retries:
+                    logger.info(f"Retrying in {delay} seconds...")
+                    time.sleep(delay)
+                    delay *= 2
+                continue
+
+            return report, True, retry_count
+
+        logger.error(f"All {max_retries} attempts failed for {instance_id}; last error: {last_error}")
+        return _invalid_report(max_retries, last_error, last_raw_response), False, retry_count
 
     def run(self, context_file, on_progress=None, resource_id=None, run_id=None):
         """resource_id scopes context building to that one resource (see
@@ -120,15 +174,13 @@ class Analyzer:
 
         prompt = self.prompt.build_prompt(context)
 
-        response = self.llm.analyze(prompt)
+        report, succeeded, _retry_count = self._analyze_with_retries(prompt, instance_id)
 
         if on_progress:
             on_progress("GENERATING_RCA", 80, instance_id)
 
-        try:
-            report = json.loads(response)
-        except Exception:
-            report = {"raw_response": response}
+        if not succeeded:
+            logger.error(f"Analysis failed for {instance_id} after exhausting all retries.")
 
         self.report.save(instance_id, report)
 
@@ -198,59 +250,22 @@ class Analyzer:
             if on_progress:
                 on_progress("RUNNING_AI_ANALYSIS", 20 + int(60 * (index / total_files)), instance_id)
 
-            delay = INITIAL_RETRY_DELAY
+            report, success, retry_count = self._analyze_with_retries(prompt, instance_id)
 
-            success = False
+            self.report.save(instance_id, report)
 
-            for attempt in range(1, MAX_RETRIES + 1):
+            summary.retries += retry_count
 
-                try:
+            if success:
 
-                    logger.info(
-                        f"Analyzing {instance_id} (Attempt {attempt}/{MAX_RETRIES})"
-                    )
+                summary.successful += 1
+                summary.reports_generated += 1
 
-                    response = self.llm.analyze(prompt)
+                logger.info(
+                    f"Analysis completed successfully for {instance_id}"
+                )
 
-                    try:
-                        report = json.loads(response)
-                    except Exception:
-                        report = {"raw_response": response}
-
-                    self.report.save(instance_id, report)
-
-                    summary.successful += 1
-                    summary.reports_generated += 1
-
-                    logger.info(
-                        f"Analysis completed successfully for {instance_id}"
-                    )
-
-                    success = True
-
-                    break
-
-                except Exception as e:
-
-                    logger.error(
-                        f"Attempt {attempt}/{MAX_RETRIES} failed for {instance_id}"
-                    )
-
-                    logger.exception(e)
-
-                    summary.retries += 1
-
-                    if attempt < MAX_RETRIES:
-
-                        logger.info(
-                            f"Retrying in {delay} seconds..."
-                        )
-
-                        time.sleep(delay)
-
-                        delay *= 2
-
-            if not success:
+            else:
 
                 summary.failed += 1
 

@@ -8,6 +8,8 @@ Purpose:
 =========================================================
 """
 
+import os
+
 # AWS Region
 
 REGION = "us-east-1"
@@ -217,4 +219,21 @@ LOG_MAX_TIMELINE_EVENTS = 20
 # truncation in the package's own "limitations" list - it never silently
 # drops the cap and sends an oversized package anyway.
 LOG_MAX_EVIDENCE_PACKAGE_BYTES = 50000
+
+# =========================================================
+# Application Logging (utils/logger.py) - issue #13
+# =========================================================
+# Every process (API server, main.py's one-shot collector run,
+# dashboard) gets one log file for its whole lifetime, named by its own
+# start timestamp - a long-lived process (the API server in particular)
+# used to write to that single file with no size cap or rotation at all.
+# A RotatingFileHandler caps it and keeps a bounded number of backups
+# instead.
+LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB per file before rotating
+LOG_BACKUP_COUNT = 5
+
+# Was hardcoded to Asia/Kolkata with no way to override it - an IANA
+# zone name, read once at import time; invalid values fall back to UTC
+# (see utils/logger.py).
+LOG_TIMEZONE = os.getenv("LOG_TIMEZONE", "Asia/Kolkata")
 

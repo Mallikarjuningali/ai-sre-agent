@@ -21,7 +21,7 @@ from utils.aws_clients import (
     get_cloudwatch_client
 )
 from utils.logger import get_logger
-from utils.metric_stats import build_metric_payload
+from utils.metric_stats import build_metric_payload, fetch_metric_datapoints, fetch_metric_stats
 from utils.alarm_lookup import AlarmLookup
 from config.settings import METRIC_LOOKBACK_MINUTES, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
 # =========================================================
@@ -201,7 +201,14 @@ def get_metric(
     Retrieve the latest CloudWatch metric.
 
     Returns:
-        float or int
+        float or int - 0 when the call succeeded but returned no
+        datapoints (a real, confirmed "nothing happened in this
+        window", e.g. HTTPCode_ELB_5XX_Count with no errors). None when
+        the call itself failed (issue #9) - a throttled/denied/erroring
+        API call used to also return 0 here, making a collection
+        failure indistinguishable from a confirmed-zero error count in
+        the report; None is never mistaken for "confirmed zero"
+        downstream the way 0 was.
     """
 
     try:
@@ -239,7 +246,7 @@ def get_metric(
             f"{metric_name}: {str(e)}"
         )
 
-        return 0
+        return None
 
 
 # =========================================================
@@ -247,9 +254,8 @@ def get_metric(
 # =========================================================
 # Only RequestCount, TargetResponseTime, HTTPCode_Target_4XX/5XX_Count and
 # Healthy/UnHealthyHostCount get trend stats, per the metrics this
-# collector is asked to track trends for - ProcessedBytes and the ELB-level
-# 4XX/5XX counts (get_elb_4xx/get_elb_5xx/get_processed_bytes below) keep
-# using get_metric() above, unchanged.
+# collector is asked to track trends for - the ELB-level 4XX/5XX counts
+# (get_elb_4xx/get_elb_5xx below) keep using get_metric() above, unchanged.
 
 def get_metric_datapoints(
     namespace,
@@ -260,32 +266,16 @@ def get_metric_datapoints(
     """Fetches the previous METRIC_TREND_LOOKBACK_MINUTES of a metric at
     METRIC_TREND_PERIOD_SECONDS granularity. Exists only for this call -
     only the statistical summary (get_metric_stats, below) is ever
-    persisted, same as every other collector value in output/raw/."""
+    persisted, same as every other collector value in output/raw/.
 
-    try:
-        end_time = datetime.now(UTC)
-        start_time = end_time - timedelta(minutes=METRIC_TREND_LOOKBACK_MINUTES)
+    Shared implementation (issue #14): see utils/metric_stats.py's
+    fetch_metric_datapoints() - cloudwatch.py/autoscaling.py carried
+    their own copies of this exact logic."""
 
-        response = cloudwatch.get_metric_statistics(
-            Namespace=namespace,
-            MetricName=metric_name,
-            Dimensions=dimensions,
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=METRIC_TREND_PERIOD_SECONDS,
-            Statistics=[statistic]
-        )
-
-        return [
-            {"timestamp": point["Timestamp"], "value": point[statistic]}
-            for point in response["Datapoints"]
-        ]
-
-    except Exception as e:
-
-        logger.error(f"{metric_name}: {str(e)}")
-
-        return []
+    return fetch_metric_datapoints(
+        cloudwatch, namespace, metric_name, dimensions, statistic,
+        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+    )
 
 
 def get_metric_stats(
@@ -298,36 +288,19 @@ def get_metric_stats(
 ):
     """One CloudWatch call -> (latest_value, telemetry_payload).
 
-    latest_value is a plain rounded number (or None) - kept only for the
-    existing snapshot fields the raw record and dashboard_export.py
-    already depend on. build_metric_payload() returns {"U", "TH", "H"}
-    only - no interpreted or derived values, not even "latest".
-
-    TH is never hardcoded: alarm_lookup.find_threshold() is queried with
-    this exact same namespace/metric_name/dimensions used to fetch the
-    datapoints, and only returns a value when a real CloudWatch Alarm
-    matches it.
+    Shared implementation (issue #14): see utils/metric_stats.py's
+    fetch_metric_stats(). TH is never hardcoded: alarm_lookup.
+    find_threshold() is queried with this exact same namespace/
+    metric_name/dimensions used to fetch the datapoints, and only
+    returns a value when a real CloudWatch Alarm matches it.
 
     Both are None/None when there was no data in the window - callers
     should degrade gracefully."""
 
-    datapoints = get_metric_datapoints(namespace, metric_name, dimensions, statistic)
-
-    if not datapoints:
-        return None, None
-
-    latest_point = max(datapoints, key=lambda point: point["timestamp"])
-
-    threshold = alarm_lookup.find_threshold(namespace, metric_name, dimensions)
-
-    payload = build_metric_payload(
-        datapoints,
-        unit=unit,
-        threshold_value=threshold["V"] if threshold else None,
-        threshold_operator=threshold["OP"] if threshold else None,
+    return fetch_metric_stats(
+        cloudwatch, namespace, metric_name, dimensions, alarm_lookup, statistic, unit,
+        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
     )
-
-    return round(latest_point["value"], 2), payload
 # =========================================================
 # Build ALB CloudWatch Dimensions
 # =========================================================
@@ -354,19 +327,6 @@ def get_request_count_stats(lb_dimension, alarm_lookup):
         ),
         alarm_lookup=alarm_lookup,
         unit="Count"
-    )
-# =========================================================
-# Processed Bytes
-# =========================================================
-
-def get_processed_bytes(lb_dimension):
-
-    return get_metric(
-        namespace="AWS/ApplicationELB",
-        metric_name="ProcessedBytes",
-        dimensions=build_alb_dimensions(
-            lb_dimension
-        )
     )
 # =========================================================
 # Target Response Time
@@ -497,7 +457,7 @@ def get_unhealthy_host_count_stats(
 # Main Function
 # =========================================================
 
-def main():
+def main(alarm_lookup=None, resource_id=None):
 
     logger.info("Starting ALB Collector...")
 
@@ -524,10 +484,12 @@ def main():
 
         return
 
-    # One describe_alarms() call for this entire run - every metric below
-    # looks its threshold up against this same in-memory index instead of
-    # querying CloudWatch Alarms per metric.
-    alarm_lookup = AlarmLookup(cloudwatch)
+    # One describe_alarms() call for this entire investigation run,
+    # shared across cloudwatch/alb/autoscaling (issue #10) - see
+    # collector/cloudwatch.py::main()'s comment for why alarm_lookup is
+    # now a parameter instead of always building its own here.
+    if alarm_lookup is None:
+        alarm_lookup = AlarmLookup(cloudwatch)
 
     alb_output = []
 
@@ -541,22 +503,58 @@ def main():
         print(f"State         : {alb['State']['Code']}")
         print(f"VPC ID        : {alb['VpcId']}")
 
+        # issue #10: when this run is scoped to a single resource (see
+        # api/investigation_manager.py::_execute_resource) and this ALB
+        # isn't the target, skip its (and every one of its target
+        # groups') CloudWatch calls entirely and emit an identity-only
+        # skeleton instead - a single-resource investigation used to pay
+        # for every ALB's full metrics even when only one resource was
+        # ever going to be analyzed. The skeleton still carries this
+        # ALB's name so context_builder.py's resource index / stale-
+        # context-file pruning (ContextBuilder.run_for_resource()'s
+        # docstring) keeps working; that method only ever saves the one
+        # target resource's context anyway.
+        if resource_id is not None and alb["LoadBalancerName"] != resource_id:
+
+            alb_output.append({
+                "alb_name": alb["LoadBalancerName"],
+                "dns_name": alb["DNSName"],
+                "scheme": alb["Scheme"],
+                "state": alb["State"]["Code"],
+                "vpc_id": alb["VpcId"],
+                "metrics": {
+                    "request_count": None,
+                    "response_time": None,
+                    "elb_4xx": None,
+                    "elb_5xx": None,
+                    "target_4xx": None,
+                    "target_5xx": None,
+                },
+                "target_groups": [],
+                "MetricTrends": {},
+            })
+
+            continue
+
         lb_dimension = get_alb_dimension(
             alb["LoadBalancerArn"]
         )
 
         request_count, request_count_payload = get_request_count_stats(lb_dimension, alarm_lookup)
-        processed_bytes = get_processed_bytes(lb_dimension)
         response_time, response_time_payload = get_target_response_time_stats(lb_dimension, alarm_lookup)
         elb_4xx = get_elb_4xx(lb_dimension)
         elb_5xx = get_elb_5xx(lb_dimension)
         target_4xx, target_4xx_payload = get_target_4xx_stats(lb_dimension, alarm_lookup)
         target_5xx, target_5xx_payload = get_target_5xx_stats(lb_dimension, alarm_lookup)
 
-        request_count = request_count or 0
-        response_time = response_time or 0
-        target_4xx = target_4xx or 0
-        target_5xx = target_5xx or 0
+        # issue #9: previously coalesced to 0 here, which threw away
+        # get_metric_stats()'s own None-on-no-data/failure signal before
+        # it ever reached the report - a collection failure and a
+        # confirmed zero looked identical. Left as None (or a real
+        # number) all the way into alb_output/alb.json; every downstream
+        # reader (dashboard_export.py, report_viewer.py's format_number/
+        # _metric_text) already renders a missing metric as "-" rather
+        # than crashing on it.
 
         alb_metric_trends = {}
         for key, payload in (
@@ -572,7 +570,6 @@ def main():
         print("-" * 70)
 
         print(f"Request Count : {request_count}")
-        print(f"ProcessedBytes: {processed_bytes}")
         print(f"Response Time : {response_time} sec")
         print(f"ELB 4XX       : {elb_4xx}")
         print(f"ELB 5XX       : {elb_5xx}")
@@ -610,8 +607,12 @@ def main():
                 alarm_lookup
             )
 
-            healthy = healthy or 0
-            unhealthy = unhealthy or 0
+            # issue #9: left as None-capable rather than coalesced to 0
+            # here - see the request_count/response_time/target_4xx/
+            # target_5xx comment above main() for why; a confirmed "0
+            # healthy hosts" (real outage) must stay distinguishable
+            # from "CloudWatch call failed" (unknown), not collapsed
+            # into the same value.
 
             tg_metric_trends = {}
             for key, payload in (
@@ -673,8 +674,6 @@ def main():
             "metrics": {
 
                 "request_count": request_count,
-
-                "processed_bytes": processed_bytes,
 
                 "response_time": response_time,
 

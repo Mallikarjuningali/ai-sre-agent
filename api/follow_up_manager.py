@@ -36,6 +36,7 @@ Purpose:
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -199,6 +200,19 @@ class FollowUpManager:
     def __init__(self):
         # Reused across questions (issue #5) instead of rebuilt per question.
         self._engine: Optional[LLMEngine] = None
+
+        # Job tracking (issue #8) - ask() makes a real ~60s Gemini call;
+        # running it synchronously inside the FastAPI route handler ties
+        # up one of Starlette's limited threadpool threads for the whole
+        # duration, and enough concurrent questions exhaust that pool for
+        # every route on the API, not just this one. start_ask() instead
+        # launches ask() on its own thread (outside Starlette's pool
+        # entirely) and returns immediately with a job_id; the route
+        # handler polls get_job_status() - mirrors
+        # api/investigation_manager.py's run_id/thread/status pattern,
+        # applied per-question instead of per-investigation-run.
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._jobs_lock = threading.Lock()
 
     def ask(self, investigation_id: str, question: str) -> Dict[str, Any]:
         question = (question or "").strip()
@@ -475,3 +489,62 @@ class FollowUpManager:
         if session is None:
             return {"investigation_id": investigation_id, "conversation": []}
         return session
+
+    # ------------------------------------------------------------------
+    # Async job wrapper (issue #8) - see __init__'s comment on self._jobs.
+    # ask() itself is completely unchanged; this only moves WHERE it runs.
+    # ------------------------------------------------------------------
+
+    def start_ask(self, investigation_id: str, question: str) -> Dict[str, Any]:
+        job_id = str(uuid.uuid4())
+        with self._jobs_lock:
+            self._jobs[job_id] = {
+                "job_id": job_id, "status": "QUEUED", "result": None,
+                "error": None, "error_status": None,
+            }
+
+        thread = threading.Thread(
+            target=self._run_ask_job, args=(job_id, investigation_id, question), daemon=True
+        )
+        thread.start()
+        return {"job_id": job_id, "status": "QUEUED"}
+
+    def _run_ask_job(self, job_id: str, investigation_id: str, question: str) -> None:
+        with self._jobs_lock:
+            self._jobs[job_id]["status"] = "RUNNING"
+
+        # Maps each typed error straight to the HTTP status api/app.py's
+        # own (now-unused-for-this-path) exception handlers used to map
+        # it to, so the dashboard sees the exact same status code whether
+        # the error happened before or after this became async.
+        try:
+            result = self.ask(investigation_id, question)
+        except InvestigationNotFoundError as exc:
+            self._fail_job(job_id, 404, str(exc))
+            return
+        except InvestigationSupersededError as exc:
+            self._fail_job(job_id, 409, str(exc))
+            return
+        except InvalidQuestionError as exc:
+            self._fail_job(job_id, 400, str(exc))
+            return
+        except FollowUpUnavailableError as exc:
+            self._fail_job(job_id, 503, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - a job must never stay stuck RUNNING
+            logger.error(f"Unexpected error in follow-up job {job_id} for {investigation_id}")
+            logger.exception(exc)
+            self._fail_job(job_id, 500, str(exc))
+            return
+
+        with self._jobs_lock:
+            self._jobs[job_id].update(status="COMPLETED", result=result)
+
+    def _fail_job(self, job_id: str, http_status: int, message: str) -> None:
+        with self._jobs_lock:
+            self._jobs[job_id].update(status="FAILED", error=message, error_status=http_status)
+
+    def get_job_status(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job else None

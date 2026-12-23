@@ -45,6 +45,7 @@ from typing import Any
 from .cache import cached
 from .config import AppConfig
 from .data_source import DataSource
+from .rest_backend import RestBackendBase
 
 SUMMARY_KEY = "cost-explorer/summary"
 HISTORY_KEY = "cost-explorer/history"
@@ -190,18 +191,8 @@ class UnavailableCostExplorerBackend(CostExplorerBackend):
         return None
 
 
-class RestCostExplorerBackend(CostExplorerBackend):
+class RestCostExplorerBackend(CostExplorerBackend, RestBackendBase):
     """Calls the real backend endpoints."""
-
-    def __init__(self, base_url: str, api_key: str | None = None):
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
-
-    def _headers(self) -> dict:
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        return headers
 
     def start_refresh(
         self, from_date: str | None = None, to_date: str | None = None, tag_key: str | None = None

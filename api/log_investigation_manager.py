@@ -30,7 +30,9 @@ Purpose:
 """
 
 import json
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -337,6 +339,21 @@ def _established_by_investigation(report: Dict[str, Any]) -> str:
 
 class LogInvestigationManager:
 
+    def __init__(self):
+        # Job tracking (issue #8) - investigate() makes a real ~90s
+        # AWS-logs-fetch + Gemini call; running it synchronously inside
+        # the FastAPI route handler ties up a Starlette threadpool thread
+        # for the whole duration, and enough concurrent calls exhaust that
+        # pool for every route on the API. start_investigate() instead
+        # launches investigate() on its own thread (outside Starlette's
+        # pool entirely) and returns immediately with a job_id; the route
+        # handler polls get_job_status() - mirrors
+        # api/follow_up_manager.py's own start_ask()/get_job_status(), and
+        # api/investigation_manager.py's run_id/thread/status pattern
+        # before that.
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._jobs_lock = threading.Lock()
+
     def investigate(self, investigation_id: str) -> Dict[str, Any]:
 
         run_id, resource_id = _split_investigation_id(investigation_id)
@@ -494,3 +511,62 @@ class LogInvestigationManager:
         if result is None:
             return {"investigation_id": investigation_id, "investigated": False}
         return {"investigation_id": investigation_id, "investigated": True, **result}
+
+    # ------------------------------------------------------------------
+    # Async job wrapper (issue #8) - see __init__'s comment on self._jobs.
+    # investigate() itself is completely unchanged; this only moves WHERE
+    # it runs. Mirrors api/follow_up_manager.py's start_ask() exactly.
+    # ------------------------------------------------------------------
+
+    def start_investigate(self, investigation_id: str) -> Dict[str, Any]:
+        job_id = str(uuid.uuid4())
+        with self._jobs_lock:
+            self._jobs[job_id] = {
+                "job_id": job_id, "status": "QUEUED", "result": None,
+                "error": None, "error_status": None,
+            }
+
+        thread = threading.Thread(
+            target=self._run_investigate_job, args=(job_id, investigation_id), daemon=True
+        )
+        thread.start()
+        return {"job_id": job_id, "status": "QUEUED"}
+
+    def _run_investigate_job(self, job_id: str, investigation_id: str) -> None:
+        with self._jobs_lock:
+            self._jobs[job_id]["status"] = "RUNNING"
+
+        # Maps each error to the same HTTP status api/app.py's own
+        # (now-unused-for-this-path) exception handlers used to map it
+        # to, including the bare 502 "AWS failure" fallback.
+        try:
+            result = self.investigate(investigation_id)
+        except LogInvestigationNotFoundError as exc:
+            self._fail_job(job_id, 404, str(exc))
+            return
+        except LogInvestigationSupersededError as exc:
+            self._fail_job(job_id, 409, str(exc))
+            return
+        except LogInvestigationUnsupportedResourceError as exc:
+            self._fail_job(job_id, 400, str(exc))
+            return
+        except LogInvestigationUnavailableError as exc:
+            self._fail_job(job_id, 503, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - a job must never stay stuck RUNNING
+            logger.error(f"Unexpected error in log investigation job {job_id} for {investigation_id}")
+            logger.exception(exc)
+            self._fail_job(job_id, 502, f"Log investigation failed: {exc}")
+            return
+
+        with self._jobs_lock:
+            self._jobs[job_id].update(status="COMPLETED", result=result)
+
+    def _fail_job(self, job_id: str, http_status: int, message: str) -> None:
+        with self._jobs_lock:
+            self._jobs[job_id].update(status="FAILED", error=message, error_status=http_status)
+
+    def get_job_status(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job else None

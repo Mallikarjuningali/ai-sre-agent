@@ -8,6 +8,7 @@ executes cleanly end-to-end, which is what an import/syntax check alone
 cannot prove for Streamlit render code.
 """
 import unittest
+from pathlib import Path
 
 from tests.cost_explorer import _helpers as h  # noqa: F401
 
@@ -17,11 +18,15 @@ try:
 except ImportError:  # pragma: no cover - depends on installed streamlit version
     _APPTEST_AVAILABLE = False
 
+# tests/cost_explorer/test_dashboard_ui_smoke.py -> repo root is two levels up.
+# Was hardcoded to the original author's own Mac path (issue #12) - computed
+# here instead so this runs on any machine/checkout.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _SCRIPT = '''
 import sys
-sys.path.insert(0, "/Users/mallikarjun.ingali/Desktop/personal/ai-sre-agent")
-sys.path.insert(0, "/Users/mallikarjun.ingali/Desktop/personal/ai-sre-agent/dashboard")
+sys.path.insert(0, "__REPO_ROOT__")
+sys.path.insert(0, "__DASHBOARD_ROOT__")
 
 from types import SimpleNamespace
 
@@ -85,7 +90,7 @@ services = SimpleNamespace(cost_explorer=_StubCostExplorerService(), cost_refres
 config = SimpleNamespace()
 
 cost_explorer.render(services, config)
-'''
+'''.replace("__REPO_ROOT__", str(_REPO_ROOT)).replace("__DASHBOARD_ROOT__", str(_REPO_ROOT / "dashboard"))
 
 
 @unittest.skipUnless(_APPTEST_AVAILABLE, "streamlit.testing.v1.AppTest not available in this environment")

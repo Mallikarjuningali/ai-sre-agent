@@ -14,7 +14,7 @@ Purpose:
 # Import Required Libraries
 # =========================================================
 
-from datetime import datetime, timedelta, UTC
+from datetime import datetime, UTC
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -24,9 +24,9 @@ from utils.aws_clients import (
     get_cloudwatch_client
 )
 from utils.logger import get_logger
-from utils.metric_stats import build_metric_payload
+from utils.metric_stats import build_metric_payload, fetch_metric_datapoints, fetch_metric_stats
 from utils.alarm_lookup import AlarmLookup
-from config.settings import METRIC_LOOKBACK_MINUTES, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
+from config.settings import METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
 # =========================================================
 # Logger
 # =========================================================
@@ -168,86 +168,13 @@ def discover_scaling_policies(asg_name):# ======================================
 
 
 # =========================================================
-# Generic CloudWatch Metric Function
-# =========================================================
-
-def get_metric(
-    metric_name,
-    asg_name,
-    statistic="Average"
-):
-    """
-    Retrieve Auto Scaling CloudWatch metric.
-
-    Returns:
-        float
-    """
-
-    try:
-        end_time = datetime.now(UTC)
-        start_time = end_time - timedelta(minutes=METRIC_LOOKBACK_MINUTES)
-
-
-        response = cloudwatch.get_metric_statistics(
-
-            Namespace="AWS/AutoScaling",
-
-            MetricName=metric_name,
-
-            Dimensions=[
-                {
-                    "Name": "AutoScalingGroupName",
-                    "Value": asg_name
-                }
-            ],
-
-            StartTime=start_time,
-
-            EndTime=end_time,
-
-            Period=300,
-
-            Statistics=[statistic]
-
-        )
-
-        datapoints = response["Datapoints"]
-
-        if not datapoints:
-            logger.warning(f"No CloudWatch data found for {metric_name}")
-            return 0
-
-        latest = max(
-
-            datapoints,
-
-            key=lambda x: x["Timestamp"]
-
-        )
-
-        return round(
-            latest[statistic],
-            2
-        )
-
-    except Exception as e:
-
-        logger.error(
-            f"{metric_name}: {str(e)}"
-        )
-
-        return 0
-
-
-# =========================================================
 # Generic CloudWatch Metric Statistics (trend-aware)
 # =========================================================
 # Only Desired Capacity, InService and Pending Instances get trend stats,
-# per the metrics this collector is asked to track trends for -
-# Terminating/Total Instances (below) keep using get_metric() above,
-# unchanged. Scaling activities already carry their own recent-activity
-# list (discover_scaling_activities), reused as-is - no separate stats
-# needed there.
+# per the metrics this collector is asked to track trends for. Scaling
+# activities already carry their own recent-activity list
+# (discover_scaling_activities), reused as-is - no separate stats needed
+# there.
 
 ASG_NAMESPACE = "AWS/AutoScaling"
 
@@ -273,32 +200,19 @@ def get_metric_datapoints(
     """Fetches the previous METRIC_TREND_LOOKBACK_MINUTES of a metric at
     METRIC_TREND_PERIOD_SECONDS granularity. Exists only for this call -
     only the statistical summary (get_metric_stats, below) is ever
-    persisted, same as every other collector value in output/raw/."""
+    persisted, same as every other collector value in output/raw/.
 
-    try:
-        end_time = datetime.now(UTC)
-        start_time = end_time - timedelta(minutes=METRIC_TREND_LOOKBACK_MINUTES)
+    Shared implementation (issue #14): see utils/metric_stats.py's
+    fetch_metric_datapoints() - cloudwatch.py/alb.py carried their own
+    copies of this exact logic. This wrapper keeps autoscaling.py's own
+    (metric_name, asg_name) signature, resolving namespace/dimensions
+    from ASG_NAMESPACE/asg_dimensions() since every ASG metric lives in
+    that one namespace."""
 
-        response = cloudwatch.get_metric_statistics(
-            Namespace=ASG_NAMESPACE,
-            MetricName=metric_name,
-            Dimensions=asg_dimensions(asg_name),
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=METRIC_TREND_PERIOD_SECONDS,
-            Statistics=[statistic]
-        )
-
-        return [
-            {"timestamp": point["Timestamp"], "value": point[statistic]}
-            for point in response["Datapoints"]
-        ]
-
-    except Exception as e:
-
-        logger.error(f"{metric_name}: {str(e)}")
-
-        return []
+    return fetch_metric_datapoints(
+        cloudwatch, ASG_NAMESPACE, metric_name, asg_dimensions(asg_name), statistic,
+        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+    )
 
 
 def get_metric_stats(
@@ -310,36 +224,19 @@ def get_metric_stats(
 ):
     """One CloudWatch call -> (latest_value, telemetry_payload).
 
-    latest_value is a plain rounded number (or None) - kept only for the
-    existing snapshot fields the raw record already depends on.
-    build_metric_payload() returns {"U", "TH", "H"} only - no interpreted
-    or derived values, not even "latest".
-
-    TH is never hardcoded: alarm_lookup.find_threshold() is queried with
-    the same ASG_NAMESPACE + asg_dimensions(asg_name) used to fetch the
-    datapoints, and only returns a value when a real CloudWatch Alarm
-    matches it.
+    Shared implementation (issue #14): see utils/metric_stats.py's
+    fetch_metric_stats(). TH is never hardcoded: alarm_lookup.
+    find_threshold() is queried with the same ASG_NAMESPACE +
+    asg_dimensions(asg_name) used to fetch the datapoints, and only
+    returns a value when a real CloudWatch Alarm matches it.
 
     Both are None/None when there was no data in the window - callers
     should degrade gracefully."""
 
-    datapoints = get_metric_datapoints(metric_name, asg_name, statistic)
-
-    if not datapoints:
-        return None, None
-
-    latest_point = max(datapoints, key=lambda point: point["timestamp"])
-
-    threshold = alarm_lookup.find_threshold(ASG_NAMESPACE, metric_name, asg_dimensions(asg_name))
-
-    payload = build_metric_payload(
-        datapoints,
-        unit=unit,
-        threshold_value=threshold["V"] if threshold else None,
-        threshold_operator=threshold["OP"] if threshold else None,
+    return fetch_metric_stats(
+        cloudwatch, ASG_NAMESPACE, metric_name, asg_dimensions(asg_name), alarm_lookup, statistic, unit,
+        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
     )
-
-    return round(latest_point["value"], 2), payload
 
 
 # =========================================================
@@ -376,26 +273,11 @@ def get_pending_instances_stats(asg_name, alarm_lookup):
     )
 
 
-def get_terminating_instances(asg_name):
-
-    return get_metric(
-        "GroupTerminatingInstances",
-        asg_name
-    )
-
-
-def get_total_instances(asg_name):
-
-    return get_metric(
-        "GroupTotalInstances",
-        asg_name
-    
-    )
 # =========================================================
 # Main Function
 # =========================================================
 
-def main():
+def main(alarm_lookup=None, resource_id=None):
 
     logger.info("Starting Auto Scaling Collector...")
 
@@ -422,10 +304,12 @@ def main():
 
         return
 
-    # One describe_alarms() call for this entire run - every metric below
-    # looks its threshold up against this same in-memory index instead of
-    # querying CloudWatch Alarms per metric.
-    alarm_lookup = AlarmLookup(cloudwatch)
+    # One describe_alarms() call for this entire investigation run,
+    # shared across cloudwatch/alb/autoscaling (issue #10) - see
+    # collector/cloudwatch.py::main()'s comment for why alarm_lookup is
+    # now a parameter instead of always building its own here.
+    if alarm_lookup is None:
+        alarm_lookup = AlarmLookup(cloudwatch)
 
     asg_output = []
 
@@ -450,6 +334,55 @@ def main():
         print("\nCloudWatch Metrics")
         print("-" * 70)
 
+        # issue #10: when this run is scoped to a single resource (see
+        # api/investigation_manager.py::_execute_resource) and this ASG
+        # isn't the target, skip its CloudWatch/scaling-policy/scaling-
+        # activity calls entirely and emit an identity-only skeleton
+        # instead - a single-resource investigation used to pay for
+        # every ASG's full metrics even when only one resource was ever
+        # going to be analyzed. The skeleton still carries this ASG's
+        # name and its (already-fetched, no extra call) instance list so
+        # context_builder.py's resource index / stale-context-file
+        # pruning (ContextBuilder.run_for_resource()'s docstring) keeps
+        # working; that method only ever saves the one target resource's
+        # context anyway.
+        if resource_id is not None and asg["AutoScalingGroupName"] != resource_id:
+
+            instances = [
+                {
+                    "instance_id": instance["InstanceId"],
+                    "lifecycle_state": instance["LifecycleState"],
+                    "health_status": instance["HealthStatus"],
+                    "availability_zone": instance["AvailabilityZone"],
+                    "instance_type": instance.get("InstanceType", "Unknown"),
+                }
+                for instance in asg["Instances"]
+            ]
+
+            asg_output.append({
+                "asg_name": asg["AutoScalingGroupName"],
+                "launch_template": asg.get("LaunchTemplate", {}),
+                "min_size": asg["MinSize"],
+                "max_size": asg["MaxSize"],
+                "desired_capacity": asg["DesiredCapacity"],
+                "default_cooldown": asg["DefaultCooldown"],
+                "health_check_type": asg["HealthCheckType"],
+                "health_check_grace_period": asg["HealthCheckGracePeriod"],
+                "availability_zones": asg["AvailabilityZones"],
+                "target_groups": asg["TargetGroupARNs"],
+                "metrics": {
+                    "desired_capacity": None,
+                    "in_service": None,
+                    "pending": None,
+                },
+                "instances": instances,
+                "scaling_policies": [],
+                "scaling_activities": [],
+                "MetricTrends": {},
+            })
+
+            continue
+
         desired, desired_payload = get_desired_capacity_stats(
             asg["AutoScalingGroupName"],
             alarm_lookup
@@ -465,17 +398,13 @@ def main():
             alarm_lookup
         )
 
-        terminating = get_terminating_instances(
-            asg["AutoScalingGroupName"]
-        )
-
-        total = get_total_instances(
-            asg["AutoScalingGroupName"]
-        )
-
-        desired = desired or 0
-        inservice = inservice or 0
-        pending = pending or 0
+        # issue #9: previously coalesced to 0 here, which threw away
+        # get_metric_stats()'s own None-on-no-data/failure signal before
+        # it ever reached the report. Left as None (or a real number)
+        # all the way into asg_output/autoscaling.json; downstream
+        # readers (dashboard_export.py, report_viewer.py's
+        # format_number) already render a missing metric as "-" rather
+        # than crashing on it.
 
         asg_metric_trends = {}
         for key, payload in (
@@ -489,8 +418,6 @@ def main():
         print(f"Desired Capacity : {desired}")
         print(f"In Service       : {inservice}")
         print(f"Pending          : {pending}")
-        print(f"Terminating      : {terminating}")
-        print(f"Total Instances  : {total}")
 
         print("\nInstances")
         print("-" * 70)
@@ -625,10 +552,6 @@ def main():
                 "in_service": inservice,
 
                 "pending": pending,
-
-                "terminating": terminating,
-
-                "total_instances": total
 
             },
 

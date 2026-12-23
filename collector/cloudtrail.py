@@ -199,20 +199,6 @@ def main():
 
     print(f"\nTotal Events : {len(events)}\n")
 
-    for event in events:
-
-        print(event["EventName"])
-
-# =========================================================
-# Main Function
-# =========================================================
-
-def main():
-
-    events = discover_events()
-
-    print(f"\nTotal Events : {len(events)}\n")
-
     parsed_events = []
 
     for event in events:
@@ -261,6 +247,15 @@ def main():
         "cloudtrail.json",
         {
             "collector": "cloudtrail",
+            # issue #9: alb.json/autoscaling.json already carry a
+            # "timestamp" that context_builder.py::ContextBuilder.
+            # load_json() uses to reject stale output from a previous run
+            # (see that method's docstring) - cloudtrail.json never had
+            # one, so a
+            # stale leftover file (e.g. this run's own collector call
+            # failing before it got a chance to overwrite it) would be
+            # silently treated as current and mixed into a new run.
+            "timestamp": datetime.now(UTC).isoformat(),
             "resources": parsed_events
         }
     )

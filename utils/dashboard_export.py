@@ -19,10 +19,11 @@ Purpose:
 """
 
 import json
-import os
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from utils.writer import atomic_write_json
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -218,17 +219,6 @@ def load_prev_state():
     if not STATE_FILE.exists():
         return {}
     return read_json(STATE_FILE) or {}
-
-
-def atomic_write_json(path: Path, obj):
-    """Write-to-temp + os.replace() so the dashboard's poller never observes
-    a half-written file (a mid-write JSONDecodeError on collectors.json alone
-    is enough to blank the entire dashboard app - see app.py)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
-    os.replace(tmp_path, path)
 
 
 def find_run_id_for(runs, at_dt):

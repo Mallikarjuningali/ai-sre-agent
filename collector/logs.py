@@ -28,6 +28,7 @@ Purpose:
 """
 
 import gzip
+import time
 from datetime import datetime, timedelta, UTC
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -39,6 +40,8 @@ from config.settings import (
     LOG_MAX_S3_OBJECTS_SCANNED,
     LOG_MAX_RAW_EVENTS,
     LOG_MAX_EC2_SOURCES_PER_INVESTIGATION,
+    LOG_INSIGHTS_POLL_TIMEOUT_SECONDS,
+    LOG_INSIGHTS_POLL_INTERVAL_SECONDS,
 )
 
 logger = get_logger(__name__)
@@ -288,6 +291,124 @@ def fetch_ec2_log_events(log_group, log_stream, start_dt, end_dt):
             break
 
     return events[:LOG_MAX_RAW_EVENTS]
+
+
+# =========================================================
+# EC2 - CloudWatch Logs Insights (Gemini-targeted query)
+# =========================================================
+# Runs a query already BUILT and VALIDATED by
+# utils/log_insights_query.py - this function never constructs or
+# validates query text itself, and never chooses the log group or time
+# range from anything other than its own direct arguments (never from
+# text inside query_string). See that module's docstring for the full
+# security rationale (Gemini only ever proposes the inside of one
+# `filter` stage).
+
+class LogInsightsUnavailableError(Exception):
+    """Raised when a Logs Insights query could not be EXECUTED (missing
+    IAM permission, any other AWS failure, a non-"Complete" terminal
+    status, or our own poll timeout) - distinct from a query that ran
+    to "Complete" and genuinely matched zero rows. Conflating the two
+    (as an earlier version of this function did, returning [] for both)
+    made a permission error indistinguishable from "no evidence found",
+    which is the worst failure mode for an RCA tool: it looks like a
+    clean negative result instead of a broken one. Callers must catch
+    this and fall back to fetch_ec2_log_events() rather than accepting
+    an empty list at face value."""
+
+
+def run_log_insights_query(log_group, query_string, start_dt, end_dt, poll_timeout=None, poll_interval=None):
+    """Runs one CloudWatch Logs Insights query against log_group for
+    [start_dt, end_dt], polling start_query()/get_query_results() until
+    it reaches "Complete" or poll_timeout elapses. Returns a list of
+    {"timestamp": datetime, "message": str} - the SAME shape
+    fetch_ec2_log_events() already returns, so every downstream stage
+    (context/log_evidence_builder.py) consumes either source identically.
+
+    Only a query that reaches status "Complete" returns normally (an
+    empty list there is a genuine, trustworthy "zero matches"). Every
+    other outcome - an AWS failure on start_query()/get_query_results(),
+    a missing queryId, a "Failed"/"Cancelled"/"Timeout"/"Unknown"
+    terminal status, or our own poll_timeout elapsing - raises
+    LogInsightsUnavailableError instead of silently returning [],
+    because none of those mean "ran fine and found nothing." See that
+    exception's docstring for why this distinction matters. start_query()'s
+    startTime/endTime are EPOCH SECONDS (NOT milliseconds, unlike
+    filter_log_events()'s startTime/endTime) - a real, easy-to-get-wrong
+    AWS API inconsistency, not a typo."""
+
+    poll_timeout = LOG_INSIGHTS_POLL_TIMEOUT_SECONDS if poll_timeout is None else poll_timeout
+    poll_interval = LOG_INSIGHTS_POLL_INTERVAL_SECONDS if poll_interval is None else poll_interval
+
+    try:
+        start_response = logs_client.start_query(
+            logGroupName=log_group,
+            startTime=int(start_dt.timestamp()),
+            endTime=int(end_dt.timestamp()),
+            queryString=query_string,
+        )
+    except (BotoCoreError, ClientError) as exc:
+        logger.error(f"start_query failed for log group {log_group}: {exc}")
+        raise LogInsightsUnavailableError(f"start_query failed: {exc}") from exc
+
+    query_id = start_response.get("queryId")
+    if not query_id:
+        raise LogInsightsUnavailableError("start_query returned no queryId")
+
+    deadline = time.monotonic() + poll_timeout
+
+    while time.monotonic() < deadline:
+
+        try:
+            results_response = logs_client.get_query_results(queryId=query_id)
+        except (BotoCoreError, ClientError) as exc:
+            logger.error(f"get_query_results failed for query {query_id}: {exc}")
+            raise LogInsightsUnavailableError(f"get_query_results failed: {exc}") from exc
+
+        status = results_response.get("status")
+
+        if status == "Complete":
+            return _parse_insights_results(results_response.get("results") or [])
+
+        if status in ("Failed", "Cancelled", "Timeout", "Unknown"):
+            logger.warning(f"Logs Insights query {query_id} ended with status {status}.")
+            raise LogInsightsUnavailableError(f"query ended with status {status}")
+
+        time.sleep(poll_interval)
+
+    logger.warning(f"Logs Insights query {query_id} did not complete within {poll_timeout}s.")
+    try:
+        logs_client.stop_query(queryId=query_id)
+    except (BotoCoreError, ClientError):
+        pass
+    raise LogInsightsUnavailableError(f"query did not complete within {poll_timeout}s")
+
+
+def _parse_insights_results(rows):
+    """Each row is a list of {"field": ..., "value": ...} dicts - pulls
+    out @timestamp/@message (the only two this module's queries ever
+    select) and skips a row missing either rather than fabricating a
+    value. @timestamp's format is AWS's own fixed
+    "yyyy-MM-dd HH:mm:ss.SSS", always UTC."""
+
+    events = []
+
+    for row in rows:
+        fields = {entry.get("field"): entry.get("value") for entry in row}
+        message = fields.get("@message")
+        timestamp_text = fields.get("@timestamp")
+
+        if message is None or timestamp_text is None:
+            continue
+
+        try:
+            timestamp = datetime.strptime(timestamp_text, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=UTC)
+        except ValueError:
+            continue
+
+        events.append({"timestamp": timestamp, "message": message})
+
+    return events
 
 
 # =========================================================

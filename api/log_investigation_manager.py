@@ -33,12 +33,21 @@ import json
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import collector.logs as log_collector
-from config.settings import REGION, LOG_MAX_ASG_MEMBER_INSTANCES_SCANNED
+from collector.logs import LogInsightsUnavailableError
+from config.settings import REGION, LOG_MAX_ASG_MEMBER_INSTANCES_SCANNED, MAX_LOG_INVESTIGATION_AGE_DAYS
 from context.evidence_gap import assess_evidence_gap, build_log_investigation_plan
+from llm.log_query_prompt_builder import LogQueryPromptBuilder
+from utils.log_insights_query import (
+    FilterValidationError,
+    build_fallback_filter,
+    build_query as build_log_insights_query,
+    validate_filter_expression,
+)
 from context.log_evidence_builder import (
     build_evidence_package,
     empty_evidence_package,
@@ -74,6 +83,15 @@ class LogInvestigationSupersededError(Exception):
 class LogInvestigationUnsupportedResourceError(Exception):
     """This resource's type has no supported log source design (only
     EC2/Load Balancer/Auto Scaling Group are supported)."""
+
+
+class LogInvestigationWindowTooOldError(Exception):
+    """The metric investigation being log-investigated used a custom
+    time window (utils/time_window.py) that starts further back than
+    MAX_LOG_INVESTIGATION_AGE_DAYS - raw log/access-log volume over a
+    wide range is too large to fetch and reason over in one pass, so
+    this feature refuses outright rather than attempt a partial or
+    silently-narrowed scan."""
 
 
 class LogInvestigationUnavailableError(Exception):
@@ -161,19 +179,60 @@ def _merge_filters_by_source(plan: Dict[str, Any]) -> Dict[str, list]:
     return merged
 
 
-def _fetch_ec2_events(resource_id: str, window: Dict[str, Any], tokens, source_hints=None, filters_by_source=None):
-    """Returns (raw_events, log_source, limitation_or_none, sources).
-    source_hints (from context/evidence_gap.py) prioritizes which
-    discovered log groups are investigated first - never changes WHETHER
-    a source is found, only WHICH ones are preferred; up to
-    LOG_MAX_EC2_SOURCES_PER_INVESTIGATION distinct sources may be
-    investigated (see collector/logs.py::discover_ec2_log_sources).
-    Each event's "source" is set to the investigation plan's own abstract
-    source-type name (e.g. "nginx_error") when the discovered log group's
-    real name can be confidently classified against it (see
-    _classify_source_type) - this is what lets build_evidence_package()
-    apply that source's own filters_by_source terms to exactly these
-    events, never to unrelated sources."""
+def _resolve_ec2_filter_expression(report: Dict[str, Any], tokens, resource_type: str) -> Optional[str]:
+    """Best-effort Gemini-proposed CloudWatch Logs Insights filter
+    condition (see llm/log_query_prompt_builder.py), closing the
+    "vocabulary gap" the literal `tokens` table can't - validated with
+    utils.log_insights_query.validate_filter_expression() before use.
+
+    Falls back to build_fallback_filter(tokens) - a deterministic,
+    Gemini-free OR-chain of the SAME literal tokens the rest of this
+    module already uses - on ANY failure: the Gemini call erroring or
+    timing out, a malformed response, or a proposal that fails
+    validation. Never raises, and never lets an unvalidated string reach
+    AWS; this call is purely best-effort on top of an already-working
+    feature, not a required step."""
+
+    try:
+        prompt = LogQueryPromptBuilder().build_prompt(report, resource_type)
+        raw_response = LLMEngine().analyze(prompt)
+        proposed = _parse_query_response(raw_response)
+        if proposed:
+            return validate_filter_expression(proposed)
+    except FilterValidationError as exc:
+        logger.info(f"Gemini-proposed log filter rejected by validation, falling back: {exc}")
+    except Exception as exc:  # noqa: BLE001 - this call is purely best-effort
+        logger.warning(f"Log query generation failed, falling back to literal tokens: {exc}")
+
+    return build_fallback_filter(tokens)
+
+
+def _fetch_ec2_events(resource_id: str, window: Dict[str, Any], tokens, report: Dict[str, Any], source_hints=None, filters_by_source=None):
+    """Returns (raw_events, log_source, limitation_or_none, sources,
+    pre_filtered). source_hints (from context/evidence_gap.py)
+    prioritizes which discovered log groups are investigated first -
+    never changes WHETHER a source is found, only WHICH ones are
+    preferred; up to LOG_MAX_EC2_SOURCES_PER_INVESTIGATION distinct
+    sources may be investigated (see
+    collector/logs.py::discover_ec2_log_sources). Each event's "source"
+    is set to the investigation plan's own abstract source-type name
+    (e.g. "nginx_error") when the discovered log group's real name can
+    be confidently classified against it (see _classify_source_type) -
+    this is what lets build_evidence_package() apply that source's own
+    filters_by_source terms to exactly these events, never to unrelated
+    sources.
+
+    Each discovered log group is queried with a CloudWatch Logs Insights
+    query (see collector/logs.py::run_log_insights_query) scoped to that
+    group's own instance-named stream, using a filter condition resolved
+    by _resolve_ec2_filter_expression() above - this replaces the old
+    flat, unfiltered fetch_ec2_log_events() call so a noisy log group's
+    relevant lines are found server-side instead of downloaded wholesale
+    and filtered after the fact. pre_filtered=True tells
+    build_evidence_package() these events are already relevance-filtered
+    by construction, so it must not re-apply its own literal-keyword
+    filter on top (see that function's own docstring for why that would
+    silently drop genuinely relevant results)."""
 
     discovered = log_collector.discover_ec2_log_sources(resource_id, source_hints=source_hints)
     filters_by_source = filters_by_source or {}
@@ -181,24 +240,66 @@ def _fetch_ec2_events(resource_id: str, window: Dict[str, Any], tokens, source_h
     if not discovered:
         reason = "Logs unavailable for this resource - no configured CloudWatch Logs stream was found for this instance."
         sources = [{"type": "cloudwatch_logs", "name": None, "status": "not_discoverable", "events_found": 0, "relevant_events": 0}]
-        return [], "unavailable", reason, sources
+        return [], "unavailable", reason, sources, False
+
+    filter_expression = _resolve_ec2_filter_expression(report, tokens, resource_type="EC2")
 
     raw_events = []
     sources = []
+    any_insights_fallback = False
+
     for candidate in discovered:
-        events = log_collector.fetch_ec2_log_events(
-            candidate["log_group"], candidate["log_stream"], window["start"], window["end"]
-        )
+        used_insights = False
+
+        if filter_expression:
+            query_string = build_log_insights_query(filter_expression, log_stream=candidate["log_stream"])
+            try:
+                events = log_collector.run_log_insights_query(
+                    candidate["log_group"], query_string, window["start"], window["end"]
+                )
+                used_insights = True
+            except LogInsightsUnavailableError as exc:
+                # The query could not be EXECUTED (e.g. a missing
+                # logs:StartQuery permission) - this is NOT the same as
+                # "ran fine, found nothing" (see that exception's
+                # docstring). Falling back to the flat fetch means a
+                # real IAM/AWS problem still surfaces real log content
+                # instead of a misleadingly clean "0 events found".
+                logger.warning(
+                    f"Logs Insights unavailable for {candidate['log_group']} ({exc}) - "
+                    f"falling back to flat log fetch."
+                )
+                any_insights_fallback = True
+                events = log_collector.fetch_ec2_log_events(
+                    candidate["log_group"], candidate["log_stream"], window["start"], window["end"]
+                )
+        else:
+            events = log_collector.fetch_ec2_log_events(
+                candidate["log_group"], candidate["log_stream"], window["start"], window["end"]
+            )
+
         source_type = _classify_source_type(candidate["log_group"], filters_by_source.keys()) or candidate["log_group"]
         for event in events:
             event["source"] = source_type
         raw_events.extend(events)
         sources.append({
             "type": "cloudwatch_logs", "name": candidate["log_group"], "status": "available",
-            "events_found": len(events), "relevant_events": _relevant_count(events, tokens, filters_by_source),
+            "events_found": len(events),
+            "relevant_events": len(events) if used_insights else _relevant_count(events, tokens, filters_by_source),
         })
 
-    return raw_events, "cloudwatch_logs", None, sources
+    # If ANY candidate had to fall back to the flat, unfiltered fetch,
+    # the batch as a whole can no longer be trusted as "every event here
+    # is already relevant by construction" - the Insights-filtered
+    # candidates would wrongly skip literal-keyword filtering alongside
+    # the fallback candidate's unfiltered noise. Falling back to the
+    # pre-Insights default (re-apply the literal filter to everything)
+    # is the same behavior this whole feature started from, not a
+    # regression - it only gives up the Insights-only upside for this
+    # one batch, never silently keeps noise.
+    pre_filtered_relevant = bool(filter_expression) and not any_insights_fallback
+
+    return raw_events, "cloudwatch_logs", None, sources, pre_filtered_relevant
 
 
 def _fetch_alb_events(resource_id: str, window: Dict[str, Any], tokens, filters_by_source=None):
@@ -274,6 +375,32 @@ def _fetch_asg_events(resource_id: str, raw_context: Dict[str, Any], window: Dic
     return events, "asg_scaling_activities", None, sources
 
 
+def _parse_query_response(raw_response: str) -> Optional[str]:
+    """Parses the query-generation Gemini call's JSON response (see
+    llm/log_query_prompt_builder.py's {"filter_expression": ""} schema)
+    into the proposed string, or None for anything malformed/empty.
+    Never raises - a bad response from this SUPPLEMENTARY call must
+    degrade to the deterministic fallback in
+    _resolve_ec2_filter_expression(), never fail the whole Log
+    Investigation. The returned string is NOT yet validated - the
+    caller must still pass it through
+    utils.log_insights_query.validate_filter_expression() before use."""
+
+    try:
+        data = json.loads(raw_response)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    expression = data.get("filter_expression")
+    if not isinstance(expression, str) or not expression.strip():
+        return None
+
+    return expression
+
+
 def _parse_log_response(raw_response: str) -> Dict[str, Any]:
     """Parses Gemini's JSON response into the log-analysis schema. Never
     crashes on a malformed response - falls back to an honest message and
@@ -321,6 +448,37 @@ def _parse_log_response(raw_response: str) -> Dict[str, Any]:
         "correlation": {**fallback_correlation, **(data.get("correlation") or {})},
         "parsed": True,
     }
+
+
+def _reject_if_window_too_old(raw_context: Dict[str, Any]) -> None:
+    """Raises LogInvestigationWindowTooOldError if the metric
+    investigation's own requested_time_window (persisted by
+    collector/cloudwatch.py etc., see context/context_builder.py) starts
+    further back than MAX_LOG_INVESTIGATION_AGE_DAYS.
+
+    Deliberately reads requested_time_window - the REAL window the user
+    asked for at investigation time - rather than trying to derive an
+    age from the metric history's own "HH:MM"-only timestamps the way
+    utils/incident_window.py does; that would be unreliable for a window
+    more than a day or two old (see the "beyond 30 days it differs"
+    design discussion this cap came out of). No requested_time_window
+    (the default, no-custom-window investigation) always passes - its
+    metrics only ever cover the last hour."""
+
+    window = (raw_context.get("context") or {}).get("requested_time_window")
+    if not window or not window.get("start"):
+        return
+
+    start = datetime.fromisoformat(window["start"])
+    age_days = (datetime.now(timezone.utc) - start).days
+
+    if age_days > MAX_LOG_INVESTIGATION_AGE_DAYS:
+        raise LogInvestigationWindowTooOldError(
+            f"This investigation's time window starts {age_days} days ago - "
+            f"only logs from the last {MAX_LOG_INVESTIGATION_AGE_DAYS} days can be "
+            "analyzed. Re-run the investigation with a more recent time window to "
+            "investigate its logs."
+        )
 
 
 def _established_by_investigation(report: Dict[str, Any]) -> str:
@@ -392,6 +550,8 @@ class LogInvestigationManager:
                 f"Log investigation is not available for resource type {resource_type!r}."
             )
 
+        _reject_if_window_too_old(raw_context)
+
         # Evidence-gap assessment: purely mechanical text matching against
         # the EXISTING RCA's own wording (see context/evidence_gap.py) -
         # never a metric threshold, never a root-cause conclusion. Used
@@ -415,17 +575,19 @@ class LogInvestigationManager:
         window = resolve_analysis_window(raw_context)
 
         if resource_type == "EC2":
-            raw_events, log_source, unavailable_reason, sources = _fetch_ec2_events(
-                resource_id, window, tokens, source_hints=gap["source_hints"], filters_by_source=filters_by_source
+            raw_events, log_source, unavailable_reason, sources, pre_filtered_relevant = _fetch_ec2_events(
+                resource_id, window, tokens, report, source_hints=gap["source_hints"], filters_by_source=filters_by_source
             )
         elif resource_type == "Load Balancer":
             raw_events, log_source, unavailable_reason, sources = _fetch_alb_events(
                 resource_id, window, tokens, filters_by_source=filters_by_source
             )
+            pre_filtered_relevant = False
         else:  # "Auto Scaling Group"
             raw_events, log_source, unavailable_reason, sources = _fetch_asg_events(
                 resource_id, raw_context, window, tokens, source_hints=gap["source_hints"], filters_by_source=filters_by_source
             )
+            pre_filtered_relevant = False
 
         window_dict = {
             "incident_time": window["incident_time"].isoformat() if window["incident_time"] else None,
@@ -449,6 +611,7 @@ class LogInvestigationManager:
                 requested_window=window_dict, analyzed_window=window_dict,
                 raw_events=raw_events, report=report,
                 additional_tokens_by_source=filters_by_source,
+                pre_filtered_relevant=pre_filtered_relevant,
             )
 
         sanitized_package = LogSanitizer().sanitize(evidence_package)
@@ -548,6 +711,9 @@ class LogInvestigationManager:
             self._fail_job(job_id, 409, str(exc))
             return
         except LogInvestigationUnsupportedResourceError as exc:
+            self._fail_job(job_id, 400, str(exc))
+            return
+        except LogInvestigationWindowTooOldError as exc:
             self._fail_job(job_id, 400, str(exc))
             return
         except LogInvestigationUnavailableError as exc:

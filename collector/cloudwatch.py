@@ -48,6 +48,7 @@ from utils.aws_clients import (
 from utils.logger import get_logger
 from utils.metric_stats import build_metric_payload, fetch_metric_datapoints, fetch_metric_stats
 from utils.alarm_lookup import AlarmLookup
+from utils.time_window import resolve_cloudwatch_args
 from config.settings import METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
 # =========================================================
 # Logger
@@ -71,11 +72,16 @@ def get_metric_datapoints(
     namespace,
     metric_name,
     dimensions,
-    statistic="Average"
+    statistic="Average",
+    time_window=None,
 ):
     """
     Fetches the previous METRIC_TREND_LOOKBACK_MINUTES of a metric at
-    METRIC_TREND_PERIOD_SECONDS granularity.
+    METRIC_TREND_PERIOD_SECONDS granularity - or, when time_window (a
+    utils.time_window.TimeWindow) is given, that window instead, at a
+    period select_period_seconds() picks to fit it. Single Resource
+    Investigation's custom time-window feature; Full Investigation
+    never passes one, so its behavior is unchanged.
 
     The returned list exists only for the duration of this call - only
     the compact telemetry payload built from it (get_metric_stats, below)
@@ -89,9 +95,13 @@ def get_metric_datapoints(
     failed call here used to fail completely silently.
     """
 
+    lookback_minutes, period_seconds, end_time = resolve_cloudwatch_args(
+        time_window, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
+    )
+
     return fetch_metric_datapoints(
         cloudwatch, namespace, metric_name, dimensions, statistic,
-        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+        lookback_minutes, period_seconds, logger=logger, end_time=end_time,
     )
 
 
@@ -101,10 +111,13 @@ def get_metric_stats(
     dimensions,
     alarm_lookup,
     statistic="Average",
-    unit="Count"
+    unit="Count",
+    time_window=None,
 ):
     """
     One CloudWatch call -> (latest_value, telemetry_payload).
+
+    time_window: see get_metric_datapoints()'s docstring above.
 
     Shared implementation (issue #14): see utils/metric_stats.py's
     fetch_metric_stats(). TH is never hardcoded: alarm_lookup.
@@ -117,9 +130,13 @@ def get_metric_stats(
     degrade gracefully, not fabricate a value.
     """
 
+    lookback_minutes, period_seconds, end_time = resolve_cloudwatch_args(
+        time_window, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
+    )
+
     return fetch_metric_stats(
         cloudwatch, namespace, metric_name, dimensions, alarm_lookup, statistic, unit,
-        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+        lookback_minutes, period_seconds, logger=logger, end_time=end_time,
     )
 
 
@@ -192,7 +209,7 @@ def get_instances():
 # CPU Utilization
 # =========================================================
 
-def get_cpu_stats(instance_id, alarm_lookup):
+def get_cpu_stats(instance_id, alarm_lookup, time_window=None):
 
     return get_metric_stats(
 
@@ -210,7 +227,8 @@ def get_cpu_stats(instance_id, alarm_lookup):
         ],
 
         alarm_lookup=alarm_lookup,
-        unit="%"
+        unit="%",
+        time_window=time_window,
 
     )
 
@@ -219,7 +237,7 @@ def get_cpu_stats(instance_id, alarm_lookup):
 # Memory Usage
 # =========================================================
 
-def get_memory_stats(instance_id, alarm_lookup):
+def get_memory_stats(instance_id, alarm_lookup, time_window=None):
 
     return get_metric_stats(
 
@@ -237,7 +255,8 @@ def get_memory_stats(instance_id, alarm_lookup):
         ],
 
         alarm_lookup=alarm_lookup,
-        unit="%"
+        unit="%",
+        time_window=time_window,
 
     )
 # =========================================================
@@ -275,7 +294,7 @@ def discover_root_disk_dimensions(instance_id):
 # Disk Usage
 # =========================================================
 
-def get_disk_stats(instance_id, alarm_lookup):
+def get_disk_stats(instance_id, alarm_lookup, time_window=None):
     """Returns ("CWAgent Not Installed", None) when the agent isn't
     reporting disk metrics at all (preserved exactly, same string as
     before this was made telemetry-aware), or (latest, payload)/(None,
@@ -291,14 +310,15 @@ def get_disk_stats(instance_id, alarm_lookup):
         metric_name="disk_used_percent",
         dimensions=dimensions,
         alarm_lookup=alarm_lookup,
-        unit="%"
+        unit="%",
+        time_window=time_window,
     )
 
 # =========================================================
 # Network In
 # =========================================================
 
-def get_network_in_stats(instance_id, alarm_lookup):
+def get_network_in_stats(instance_id, alarm_lookup, time_window=None):
 
     return get_metric_stats(
 
@@ -317,7 +337,8 @@ def get_network_in_stats(instance_id, alarm_lookup):
 
         alarm_lookup=alarm_lookup,
         statistic="Sum",
-        unit="Bytes"
+        unit="Bytes",
+        time_window=time_window,
 
     )
 
@@ -326,7 +347,7 @@ def get_network_in_stats(instance_id, alarm_lookup):
 # Network Out
 # =========================================================
 
-def get_network_out_stats(instance_id, alarm_lookup):
+def get_network_out_stats(instance_id, alarm_lookup, time_window=None):
 
     return get_metric_stats(
 
@@ -345,7 +366,8 @@ def get_network_out_stats(instance_id, alarm_lookup):
 
         alarm_lookup=alarm_lookup,
         statistic="Sum",
-        unit="Bytes"
+        unit="Bytes",
+        time_window=time_window,
 
     )
 
@@ -354,7 +376,7 @@ def get_network_out_stats(instance_id, alarm_lookup):
 # EC2 Status Check
 # =========================================================
 
-def get_status_check_stats(instance_id, alarm_lookup):
+def get_status_check_stats(instance_id, alarm_lookup, time_window=None):
 
     return get_metric_stats(
 
@@ -373,7 +395,8 @@ def get_status_check_stats(instance_id, alarm_lookup):
 
         alarm_lookup=alarm_lookup,
         statistic="Maximum",
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
 
     )
 
@@ -408,7 +431,7 @@ def get_cloudwatch_alarms(alarm_lookup):
 # Collect Metrics For One Instance
 # =========================================================
 
-def collect_instance_metrics(instance, alarm_lookup):
+def collect_instance_metrics(instance, alarm_lookup, time_window=None):
     """
     Fetches each metric's previous-hour window exactly once (get_*_stats
     functions above, each returning (latest, payload)) and derives both
@@ -422,6 +445,11 @@ def collect_instance_metrics(instance, alarm_lookup):
     whole collector run - reused here for every metric so there is never
     more than one describe_alarms() call per run.
 
+    time_window: Single Resource Investigation's custom window (see
+    utils/time_window.py), forwarded unchanged to every get_*_stats()
+    call below - None (Full Investigation, or no custom window given)
+    means each keeps its own default "previous hour" behavior.
+
     Metrics unavailable in this window (e.g. CWAgent not installed) are
     simply left out of MetricTrends - "continue gracefully, include only
     what's available".
@@ -429,12 +457,12 @@ def collect_instance_metrics(instance, alarm_lookup):
 
     instance_id = instance["InstanceId"]
 
-    cpu_latest, cpu_payload = get_cpu_stats(instance_id, alarm_lookup)
-    memory_latest, memory_payload = get_memory_stats(instance_id, alarm_lookup)
-    disk_latest, disk_payload = get_disk_stats(instance_id, alarm_lookup)
-    network_in_latest, network_in_payload = get_network_in_stats(instance_id, alarm_lookup)
-    network_out_latest, network_out_payload = get_network_out_stats(instance_id, alarm_lookup)
-    status_check_latest, status_check_payload = get_status_check_stats(instance_id, alarm_lookup)
+    cpu_latest, cpu_payload = get_cpu_stats(instance_id, alarm_lookup, time_window=time_window)
+    memory_latest, memory_payload = get_memory_stats(instance_id, alarm_lookup, time_window=time_window)
+    disk_latest, disk_payload = get_disk_stats(instance_id, alarm_lookup, time_window=time_window)
+    network_in_latest, network_in_payload = get_network_in_stats(instance_id, alarm_lookup, time_window=time_window)
+    network_out_latest, network_out_payload = get_network_out_stats(instance_id, alarm_lookup, time_window=time_window)
+    status_check_latest, status_check_payload = get_status_check_stats(instance_id, alarm_lookup, time_window=time_window)
 
     metric_trends = {}
     for key, payload in (
@@ -481,7 +509,7 @@ def collect_instance_metrics(instance, alarm_lookup):
 # Collect Entire CloudWatch Inventory
 # =========================================================
 
-def collect_cloudwatch_data(alarm_lookup, resource_id=None):
+def collect_cloudwatch_data(alarm_lookup, resource_id=None, time_window=None):
     """
     resource_id (issue #10): when given (a single-resource investigation
     - see api/investigation_manager.py::_execute_resource), every
@@ -495,11 +523,24 @@ def collect_cloudwatch_data(alarm_lookup, resource_id=None):
     working exactly as before; that method only ever saves the one
     target resource's context anyway, so the other instances' None
     metrics are never read by anything downstream of this run.
+
+    time_window: the Single Resource Investigation custom window (see
+    utils/time_window.py). Only ever meaningful together with
+    resource_id - the target instance's 6 metric calls use it instead
+    of the default "previous hour"; skeleton instances never call
+    CloudWatch at all, so it has no effect on them.
     """
 
     data = {
 
         "Timestamp": datetime.now(UTC).isoformat(),
+
+        # The Single Resource Investigation custom window actually used
+        # for this run, if any - persisted so a later, separate read of
+        # this investigation (Log Investigation's own age cap) can know
+        # the REAL requested window instead of reverse-engineering it
+        # from a metric's own "HH:MM"-only H timestamps.
+        "RequestedTimeWindow": time_window.to_dict() if time_window else None,
 
         "Instances": [],
 
@@ -528,7 +569,7 @@ def collect_cloudwatch_data(alarm_lookup, resource_id=None):
             })
             continue
 
-        metrics = collect_instance_metrics(instance, alarm_lookup)
+        metrics = collect_instance_metrics(instance, alarm_lookup, time_window=time_window)
 
         data["Instances"].append(metrics)
 
@@ -603,6 +644,7 @@ def save_json(data):
         {
             "collector": "cloudwatch",
             "timestamp": data["Timestamp"],
+            "requested_time_window": data["RequestedTimeWindow"],
             "resources": data["Instances"]
         }
     )
@@ -612,7 +654,7 @@ def save_json(data):
 # Main Function
 # =========================================================
 
-def main(alarm_lookup=None, resource_id=None):
+def main(alarm_lookup=None, resource_id=None, time_window=None):
 
     print("\nCollecting CloudWatch metrics...\n")
 
@@ -629,8 +671,10 @@ def main(alarm_lookup=None, resource_id=None):
 
     # resource_id (issue #10): forwarded to collect_cloudwatch_data() -
     # see its own docstring for why this scopes the expensive per-
-    # instance metric calls down to just this one instance.
-    data = collect_cloudwatch_data(alarm_lookup, resource_id=resource_id)
+    # instance metric calls down to just this one instance. time_window
+    # (utils/time_window.py): the Single Resource Investigation custom
+    # window, None otherwise - see collect_cloudwatch_data()'s docstring.
+    data = collect_cloudwatch_data(alarm_lookup, resource_id=resource_id, time_window=time_window)
 
     print_report(data)
 

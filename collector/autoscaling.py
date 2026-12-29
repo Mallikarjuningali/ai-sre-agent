@@ -26,6 +26,7 @@ from utils.aws_clients import (
 from utils.logger import get_logger
 from utils.metric_stats import build_metric_payload, fetch_metric_datapoints, fetch_metric_stats
 from utils.alarm_lookup import AlarmLookup
+from utils.time_window import resolve_cloudwatch_args
 from config.settings import METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
 # =========================================================
 # Logger
@@ -195,12 +196,15 @@ def asg_dimensions(asg_name):
 def get_metric_datapoints(
     metric_name,
     asg_name,
-    statistic="Average"
+    statistic="Average",
+    time_window=None,
 ):
     """Fetches the previous METRIC_TREND_LOOKBACK_MINUTES of a metric at
-    METRIC_TREND_PERIOD_SECONDS granularity. Exists only for this call -
-    only the statistical summary (get_metric_stats, below) is ever
-    persisted, same as every other collector value in output/raw/.
+    METRIC_TREND_PERIOD_SECONDS granularity - or time_window instead,
+    when given (Single Resource Investigation's custom window). Exists
+    only for this call - only the statistical summary (get_metric_stats,
+    below) is ever persisted, same as every other collector value in
+    output/raw/.
 
     Shared implementation (issue #14): see utils/metric_stats.py's
     fetch_metric_datapoints() - cloudwatch.py/alb.py carried their own
@@ -209,9 +213,13 @@ def get_metric_datapoints(
     from ASG_NAMESPACE/asg_dimensions() since every ASG metric lives in
     that one namespace."""
 
+    lookback_minutes, period_seconds, end_time = resolve_cloudwatch_args(
+        time_window, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
+    )
+
     return fetch_metric_datapoints(
         cloudwatch, ASG_NAMESPACE, metric_name, asg_dimensions(asg_name), statistic,
-        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+        lookback_minutes, period_seconds, logger=logger, end_time=end_time,
     )
 
 
@@ -220,9 +228,12 @@ def get_metric_stats(
     asg_name,
     alarm_lookup,
     statistic="Average",
-    unit="Count"
+    unit="Count",
+    time_window=None,
 ):
     """One CloudWatch call -> (latest_value, telemetry_payload).
+
+    time_window: see get_metric_datapoints()'s docstring above.
 
     Shared implementation (issue #14): see utils/metric_stats.py's
     fetch_metric_stats(). TH is never hardcoded: alarm_lookup.
@@ -233,9 +244,13 @@ def get_metric_stats(
     Both are None/None when there was no data in the window - callers
     should degrade gracefully."""
 
+    lookback_minutes, period_seconds, end_time = resolve_cloudwatch_args(
+        time_window, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
+    )
+
     return fetch_metric_stats(
         cloudwatch, ASG_NAMESPACE, metric_name, asg_dimensions(asg_name), alarm_lookup, statistic, unit,
-        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+        lookback_minutes, period_seconds, logger=logger, end_time=end_time,
     )
 
 
@@ -243,33 +258,36 @@ def get_metric_stats(
 # Auto Scaling Metrics
 # =========================================================
 
-def get_desired_capacity_stats(asg_name, alarm_lookup):
+def get_desired_capacity_stats(asg_name, alarm_lookup, time_window=None):
 
     return get_metric_stats(
         "GroupDesiredCapacity",
         asg_name,
         alarm_lookup=alarm_lookup,
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )
 
 
-def get_inservice_instances_stats(asg_name, alarm_lookup):
+def get_inservice_instances_stats(asg_name, alarm_lookup, time_window=None):
 
     return get_metric_stats(
         "GroupInServiceInstances",
         asg_name,
         alarm_lookup=alarm_lookup,
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )
 
 
-def get_pending_instances_stats(asg_name, alarm_lookup):
+def get_pending_instances_stats(asg_name, alarm_lookup, time_window=None):
 
     return get_metric_stats(
         "GroupPendingInstances",
         asg_name,
         alarm_lookup=alarm_lookup,
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )
 
 
@@ -277,7 +295,7 @@ def get_pending_instances_stats(asg_name, alarm_lookup):
 # Main Function
 # =========================================================
 
-def main(alarm_lookup=None, resource_id=None):
+def main(alarm_lookup=None, resource_id=None, time_window=None):
 
     logger.info("Starting Auto Scaling Collector...")
 
@@ -296,6 +314,7 @@ def main(alarm_lookup=None, resource_id=None):
             {
                 "collector": "autoscaling",
                 "timestamp": datetime.now(UTC).isoformat(),
+                "requested_time_window": time_window.to_dict() if time_window else None,
                 "resources": []
             }
         )
@@ -385,17 +404,20 @@ def main(alarm_lookup=None, resource_id=None):
 
         desired, desired_payload = get_desired_capacity_stats(
             asg["AutoScalingGroupName"],
-            alarm_lookup
+            alarm_lookup,
+            time_window=time_window,
         )
 
         inservice, inservice_payload = get_inservice_instances_stats(
             asg["AutoScalingGroupName"],
-            alarm_lookup
+            alarm_lookup,
+            time_window=time_window,
         )
 
         pending, pending_payload = get_pending_instances_stats(
             asg["AutoScalingGroupName"],
-            alarm_lookup
+            alarm_lookup,
+            time_window=time_window,
         )
 
         # issue #9: previously coalesced to 0 here, which threw away
@@ -571,6 +593,7 @@ def main(alarm_lookup=None, resource_id=None):
         {
             "collector": "autoscaling",
             "timestamp": datetime.now(UTC).isoformat(),
+            "requested_time_window": time_window.to_dict() if time_window else None,
             "resources": asg_output
         }
     )

@@ -16,7 +16,9 @@ Contract:
       response: { "run_id": "...", "status": "QUEUED", "started_at": "..." }
 
     POST /investigation/resource
-      request:  { "resource_type": "EC2 Instance", "resource_id": "i-..." }
+      request:  { "resource_type": "EC2 Instance", "resource_id": "i-...",
+                  "start_time": "...", "end_time": "..." }  # start_time/end_time optional,
+                                                              # both given or neither
       response: { "run_id": "...", "status": "QUEUED", "started_at": "..." }
 
     GET /investigation/status/{run_id}
@@ -52,8 +54,15 @@ class InvestigationBackend(ABC):
         """Start a full-infrastructure investigation. Returns {run_id, status, started_at}."""
 
     @abstractmethod
-    def start_resource(self, resource_type: str, resource_id: str) -> dict:
-        """Start a single-resource investigation. Returns {run_id, status, started_at}."""
+    def start_resource(
+        self, resource_type: str, resource_id: str, start_time: str | None = None, end_time: str | None = None
+    ) -> dict:
+        """Start a single-resource investigation. Returns {run_id, status, started_at}.
+
+        start_time/end_time (Single Resource Investigation's custom
+        time-window feature - see utils/time_window.py on the backend):
+        optional ISO-8601 strings, both given or neither. None/None (the
+        default) keeps the backend's existing fixed-lookback behavior."""
 
     @abstractmethod
     def get_status(self, run_id: str) -> dict | None:
@@ -68,7 +77,9 @@ class UnavailableInvestigationBackend(InvestigationBackend):
     def start_full(self) -> dict:
         raise InvestigationActionError(self._MESSAGE)
 
-    def start_resource(self, resource_type: str, resource_id: str) -> dict:
+    def start_resource(
+        self, resource_type: str, resource_id: str, start_time: str | None = None, end_time: str | None = None
+    ) -> dict:
         raise InvestigationActionError(self._MESSAGE)
 
     def get_status(self, run_id: str) -> dict | None:
@@ -92,8 +103,14 @@ class RestInvestigationBackend(InvestigationBackend, RestBackendBase):
     def start_full(self) -> dict:
         return self._post("/investigation/full", {})
 
-    def start_resource(self, resource_type: str, resource_id: str) -> dict:
-        return self._post("/investigation/resource", {"resource_type": resource_type, "resource_id": resource_id})
+    def start_resource(
+        self, resource_type: str, resource_id: str, start_time: str | None = None, end_time: str | None = None
+    ) -> dict:
+        payload = {"resource_type": resource_type, "resource_id": resource_id}
+        if start_time or end_time:
+            payload["start_time"] = start_time
+            payload["end_time"] = end_time
+        return self._post("/investigation/resource", payload)
 
     def get_status(self, run_id: str) -> dict | None:
         import requests
@@ -131,8 +148,10 @@ class InvestigationService:
     def start_full_investigation(self) -> dict:
         return self._backend.start_full()
 
-    def start_resource_investigation(self, resource_type: str, resource_id: str) -> dict:
-        return self._backend.start_resource(resource_type, resource_id)
+    def start_resource_investigation(
+        self, resource_type: str, resource_id: str, start_time: str | None = None, end_time: str | None = None
+    ) -> dict:
+        return self._backend.start_resource(resource_type, resource_id, start_time=start_time, end_time=end_time)
 
     def get_run_status(self, run_id: str) -> dict | None:
         return self._backend.get_status(run_id)

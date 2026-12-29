@@ -326,6 +326,7 @@ def build_evidence_package(
     report: Dict[str, Any],
     additional_tokens: Optional[List[str]] = None,
     additional_tokens_by_source: Optional[Dict[str, List[str]]] = None,
+    pre_filtered_relevant: bool = False,
 ) -> Dict[str, Any]:
     """Runs the full pipeline and assembles the Log Evidence Package.
     `requested_window`/`analyzed_window` are both
@@ -343,7 +344,21 @@ def build_evidence_package(
     tokens, so the plan actually drives what gets kept without weakening
     the pre-existing generic detection. `total_events` still reflects every
     raw event fetched, before either relevance check - only
-    `relevant_events` and everything derived from it is affected."""
+    `relevant_events` and everything derived from it is affected.
+
+    `pre_filtered_relevant`: True when raw_events already came from a
+    source-side relevance filter (see
+    api/log_investigation_manager.py::_resolve_ec2_filter_expression -
+    a CloudWatch Logs Insights query using a Gemini-proposed condition,
+    not this module's own literal keyword table). Re-running
+    filter_by_relevance() on top of that would silently DROP events
+    Gemini correctly found just because they don't happen to contain one
+    of THIS module's own literal substrings - e.g. a query that found
+    "OutOfMemoryError" lines would lose them here if "memory_pressure"
+    wasn't one of the categories _select_relevance_categories() matched
+    against the RCA's wording. When True, every time-filtered event is
+    already relevant by construction - only the same LOG_MAX_RELEVANT_EVENTS
+    bound is still applied, never the substring check itself."""
 
     limitations: List[str] = []
 
@@ -371,9 +386,13 @@ def build_evidence_package(
             for source, terms in additional_tokens_by_source.items()
         }
 
-    relevant_events = filter_by_relevance(time_filtered, tokens, tokens_by_source)
+    if pre_filtered_relevant:
+        relevant_before_cap = len(time_filtered)
+        relevant_events = _bounded_sample(time_filtered, LOG_MAX_RELEVANT_EVENTS)
+    else:
+        relevant_events = filter_by_relevance(time_filtered, tokens, tokens_by_source)
+        relevant_before_cap = len([e for e in time_filtered if event_is_relevant(e, tokens, tokens_by_source)])
 
-    relevant_before_cap = len([e for e in time_filtered if event_is_relevant(e, tokens, tokens_by_source)])
     if relevant_before_cap > LOG_MAX_RELEVANT_EVENTS:
         limitations.append(
             "Evidence was truncated because the configured investigation limit "

@@ -342,6 +342,7 @@ class ContextBuilder:
                 "metrics": {},
                 "target_groups": [],
                 "MetricTrends": {},
+                "requested_time_window": None,
             }
 
         if resource_type == "Auto Scaling Group":
@@ -358,6 +359,7 @@ class ContextBuilder:
                 "scaling_policies": [],
                 "scaling_activities": [],
                 "MetricTrends": {},
+                "requested_time_window": None,
             }
 
         # Default: EC2 instance.
@@ -366,7 +368,8 @@ class ContextBuilder:
             "cloudwatch": None,
             "alb": None,
             "autoscaling": None,
-            "cloudtrail": []
+            "cloudtrail": [],
+            "requested_time_window": None,
         }
 
     # =====================================================
@@ -401,6 +404,12 @@ class ContextBuilder:
 
             # Attach CloudWatch data
             self.resource_index[instance_id]["cloudwatch"] = resource
+
+            # The Single Resource Investigation custom window actually
+            # used for this run, if any (see utils/time_window.py) -
+            # same value for every resource in one run, since it's set
+            # fleet-wide per collector call, not per-instance.
+            self.resource_index[instance_id]["requested_time_window"] = cloudwatch.get("requested_time_window")
 
         logger.info(
             f"CloudWatch Resources Found : {len(self.resource_index)}"
@@ -468,6 +477,7 @@ class ContextBuilder:
             entry["vpc_id"] = load_balancer.get("vpc_id")
             entry["metrics"] = load_balancer.get("metrics", {})
             entry["MetricTrends"] = load_balancer.get("MetricTrends", {})
+            entry["requested_time_window"] = alb.get("requested_time_window")
             entry["target_groups"] = [
                 {
                     "target_group_name": tg.get("target_group_name"),
@@ -545,6 +555,7 @@ class ContextBuilder:
             entry["scaling_policies"] = asg.get("scaling_policies", [])
             entry["scaling_activities"] = asg.get("scaling_activities", [])
             entry["MetricTrends"] = asg.get("MetricTrends", {})
+            entry["requested_time_window"] = autoscaling.get("requested_time_window")
 
         logger.info("Auto Scaling Groups promoted to first-class resources.")
 

@@ -76,9 +76,23 @@ class TestStartFullAndBusyGuard(unittest.TestCase):
             self.manager.start_resource("EC2 Instance", "i-1")
             try:
                 self.assertEqual(len(resource_blocker.calls), 1)
-                run_id, resource_id = resource_blocker.calls[0]
+                run_id, resource_id, time_window = resource_blocker.calls[0]
                 self.assertEqual(resource_id, "i-1")
                 self.assertIsInstance(run_id, str)
+                self.assertIsNone(time_window)
+            finally:
+                resource_blocker.release.set()
+
+    def test_start_resource_forwards_custom_time_window(self):
+        from utils.time_window import TimeWindow
+
+        window = TimeWindow.default(lookback_minutes=30)
+        resource_blocker = _BlockingExecute()
+        with patch.object(InvestigationManager, "_execute_resource", resource_blocker):
+            self.manager.start_resource("EC2 Instance", "i-1", time_window=window)
+            try:
+                _, _, forwarded_window = resource_blocker.calls[0]
+                self.assertIs(forwarded_window, window)
             finally:
                 resource_blocker.release.set()
 

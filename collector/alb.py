@@ -23,6 +23,7 @@ from utils.aws_clients import (
 from utils.logger import get_logger
 from utils.metric_stats import build_metric_payload, fetch_metric_datapoints, fetch_metric_stats
 from utils.alarm_lookup import AlarmLookup
+from utils.time_window import resolve_cloudwatch_args
 from config.settings import METRIC_LOOKBACK_MINUTES, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
 # =========================================================
 # Configure Logger
@@ -195,10 +196,15 @@ def get_metric(
     namespace,
     metric_name,
     dimensions,
-    statistic="Sum"
+    statistic="Sum",
+    time_window=None,
 ):
     """
     Retrieve the latest CloudWatch metric.
+
+    time_window (utils/time_window.py): the Single Resource
+    Investigation custom window - None (the default) keeps the
+    existing fixed "previous METRIC_LOOKBACK_MINUTES" behavior.
 
     Returns:
         float or int - 0 when the call succeeded but returned no
@@ -212,9 +218,12 @@ def get_metric(
     """
 
     try:
-        end_time = datetime.now(UTC)
-
-        start_time = end_time - timedelta(minutes=METRIC_LOOKBACK_MINUTES)
+        if time_window is not None:
+            end_time = time_window.end
+            start_time = time_window.start
+        else:
+            end_time = datetime.now(UTC)
+            start_time = end_time - timedelta(minutes=METRIC_LOOKBACK_MINUTES)
         response = cloudwatch.get_metric_statistics(
             Namespace=namespace,
             MetricName=metric_name,
@@ -261,20 +270,27 @@ def get_metric_datapoints(
     namespace,
     metric_name,
     dimensions,
-    statistic="Sum"
+    statistic="Sum",
+    time_window=None,
 ):
     """Fetches the previous METRIC_TREND_LOOKBACK_MINUTES of a metric at
-    METRIC_TREND_PERIOD_SECONDS granularity. Exists only for this call -
-    only the statistical summary (get_metric_stats, below) is ever
-    persisted, same as every other collector value in output/raw/.
+    METRIC_TREND_PERIOD_SECONDS granularity - or time_window instead,
+    when given (Single Resource Investigation's custom window). Exists
+    only for this call - only the statistical summary (get_metric_stats,
+    below) is ever persisted, same as every other collector value in
+    output/raw/.
 
     Shared implementation (issue #14): see utils/metric_stats.py's
     fetch_metric_datapoints() - cloudwatch.py/autoscaling.py carried
     their own copies of this exact logic."""
 
+    lookback_minutes, period_seconds, end_time = resolve_cloudwatch_args(
+        time_window, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
+    )
+
     return fetch_metric_datapoints(
         cloudwatch, namespace, metric_name, dimensions, statistic,
-        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+        lookback_minutes, period_seconds, logger=logger, end_time=end_time,
     )
 
 
@@ -284,9 +300,12 @@ def get_metric_stats(
     dimensions,
     alarm_lookup,
     statistic="Sum",
-    unit="Count"
+    unit="Count",
+    time_window=None,
 ):
     """One CloudWatch call -> (latest_value, telemetry_payload).
+
+    time_window: see get_metric_datapoints()'s docstring above.
 
     Shared implementation (issue #14): see utils/metric_stats.py's
     fetch_metric_stats(). TH is never hardcoded: alarm_lookup.
@@ -297,9 +316,13 @@ def get_metric_stats(
     Both are None/None when there was no data in the window - callers
     should degrade gracefully."""
 
+    lookback_minutes, period_seconds, end_time = resolve_cloudwatch_args(
+        time_window, METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS
+    )
+
     return fetch_metric_stats(
         cloudwatch, namespace, metric_name, dimensions, alarm_lookup, statistic, unit,
-        METRIC_TREND_LOOKBACK_MINUTES, METRIC_TREND_PERIOD_SECONDS, logger=logger,
+        lookback_minutes, period_seconds, logger=logger, end_time=end_time,
     )
 # =========================================================
 # Build ALB CloudWatch Dimensions
@@ -317,7 +340,7 @@ def build_alb_dimensions(lb_dimension):
 # Request Count
 # =========================================================
 
-def get_request_count_stats(lb_dimension, alarm_lookup):
+def get_request_count_stats(lb_dimension, alarm_lookup, time_window=None):
 
     return get_metric_stats(
         namespace="AWS/ApplicationELB",
@@ -326,13 +349,14 @@ def get_request_count_stats(lb_dimension, alarm_lookup):
             lb_dimension
         ),
         alarm_lookup=alarm_lookup,
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )
 # =========================================================
 # Target Response Time
 # =========================================================
 
-def get_target_response_time_stats(lb_dimension, alarm_lookup):
+def get_target_response_time_stats(lb_dimension, alarm_lookup, time_window=None):
 
     return get_metric_stats(
         namespace="AWS/ApplicationELB",
@@ -342,39 +366,42 @@ def get_target_response_time_stats(lb_dimension, alarm_lookup):
         ),
         alarm_lookup=alarm_lookup,
         statistic="Average",
-        unit="Seconds"
+        unit="Seconds",
+        time_window=time_window,
     )
 # =========================================================
 # ELB 4XX Errors
 # =========================================================
 
-def get_elb_4xx(lb_dimension):
+def get_elb_4xx(lb_dimension, time_window=None):
 
     return get_metric(
         namespace="AWS/ApplicationELB",
         metric_name="HTTPCode_ELB_4XX_Count",
         dimensions=build_alb_dimensions(
             lb_dimension
-        )
+        ),
+        time_window=time_window,
     )
 # =========================================================
 # ELB 5XX Errors
 # =========================================================
 
-def get_elb_5xx(lb_dimension):
+def get_elb_5xx(lb_dimension, time_window=None):
 
     return get_metric(
         namespace="AWS/ApplicationELB",
         metric_name="HTTPCode_ELB_5XX_Count",
         dimensions=build_alb_dimensions(
             lb_dimension
-        )
+        ),
+        time_window=time_window,
     )
 # =========================================================
 # Target 4XX Errors
 # =========================================================
 
-def get_target_4xx_stats(lb_dimension, alarm_lookup):
+def get_target_4xx_stats(lb_dimension, alarm_lookup, time_window=None):
 
     return get_metric_stats(
         namespace="AWS/ApplicationELB",
@@ -383,13 +410,14 @@ def get_target_4xx_stats(lb_dimension, alarm_lookup):
             lb_dimension
         ),
         alarm_lookup=alarm_lookup,
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )
 # =========================================================
 # Target 5XX Errors
 # =========================================================
 
-def get_target_5xx_stats(lb_dimension, alarm_lookup):
+def get_target_5xx_stats(lb_dimension, alarm_lookup, time_window=None):
 
     return get_metric_stats(
         namespace="AWS/ApplicationELB",
@@ -398,7 +426,8 @@ def get_target_5xx_stats(lb_dimension, alarm_lookup):
             lb_dimension
         ),
         alarm_lookup=alarm_lookup,
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )
 # =========================================================
 # Healthy Host Count
@@ -407,7 +436,8 @@ def get_target_5xx_stats(lb_dimension, alarm_lookup):
 def get_healthy_host_count_stats(
     lb_dimension,
     tg_dimension,
-    alarm_lookup
+    alarm_lookup,
+    time_window=None,
 ):
 
     return get_metric_stats(
@@ -425,7 +455,8 @@ def get_healthy_host_count_stats(
         ],
         alarm_lookup=alarm_lookup,
         statistic="Average",
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )
 # =========================================================
 # Unhealthy Host Count
@@ -434,7 +465,8 @@ def get_healthy_host_count_stats(
 def get_unhealthy_host_count_stats(
     lb_dimension,
     tg_dimension,
-    alarm_lookup
+    alarm_lookup,
+    time_window=None,
 ):
 
     return get_metric_stats(
@@ -452,12 +484,13 @@ def get_unhealthy_host_count_stats(
         ],
         alarm_lookup=alarm_lookup,
         statistic="Average",
-        unit="Count"
+        unit="Count",
+        time_window=time_window,
     )# =========================================================
 # Main Function
 # =========================================================
 
-def main(alarm_lookup=None, resource_id=None):
+def main(alarm_lookup=None, resource_id=None, time_window=None):
 
     logger.info("Starting ALB Collector...")
 
@@ -476,6 +509,7 @@ def main(alarm_lookup=None, resource_id=None):
             {
                 "collector": "alb",
                 "timestamp": datetime.now(UTC).isoformat(),
+                "requested_time_window": time_window.to_dict() if time_window else None,
                 "resources": []
             }
         )
@@ -540,12 +574,12 @@ def main(alarm_lookup=None, resource_id=None):
             alb["LoadBalancerArn"]
         )
 
-        request_count, request_count_payload = get_request_count_stats(lb_dimension, alarm_lookup)
-        response_time, response_time_payload = get_target_response_time_stats(lb_dimension, alarm_lookup)
-        elb_4xx = get_elb_4xx(lb_dimension)
-        elb_5xx = get_elb_5xx(lb_dimension)
-        target_4xx, target_4xx_payload = get_target_4xx_stats(lb_dimension, alarm_lookup)
-        target_5xx, target_5xx_payload = get_target_5xx_stats(lb_dimension, alarm_lookup)
+        request_count, request_count_payload = get_request_count_stats(lb_dimension, alarm_lookup, time_window=time_window)
+        response_time, response_time_payload = get_target_response_time_stats(lb_dimension, alarm_lookup, time_window=time_window)
+        elb_4xx = get_elb_4xx(lb_dimension, time_window=time_window)
+        elb_5xx = get_elb_5xx(lb_dimension, time_window=time_window)
+        target_4xx, target_4xx_payload = get_target_4xx_stats(lb_dimension, alarm_lookup, time_window=time_window)
+        target_5xx, target_5xx_payload = get_target_5xx_stats(lb_dimension, alarm_lookup, time_window=time_window)
 
         # issue #9: previously coalesced to 0 here, which threw away
         # get_metric_stats()'s own None-on-no-data/failure signal before
@@ -598,13 +632,15 @@ def main(alarm_lookup=None, resource_id=None):
             healthy, healthy_payload = get_healthy_host_count_stats(
                 lb_dimension,
                 tg_dimension,
-                alarm_lookup
+                alarm_lookup,
+                time_window=time_window,
             )
 
             unhealthy, unhealthy_payload = get_unhealthy_host_count_stats(
                 lb_dimension,
                 tg_dimension,
-                alarm_lookup
+                alarm_lookup,
+                time_window=time_window,
             )
 
             # issue #9: left as None-capable rather than coalesced to 0
@@ -701,6 +737,7 @@ def main(alarm_lookup=None, resource_id=None):
 
             "collector": "alb",
             "timestamp": datetime.now(UTC).isoformat(),
+            "requested_time_window": time_window.to_dict() if time_window else None,
 
             "resources": alb_output
 

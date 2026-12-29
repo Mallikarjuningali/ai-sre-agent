@@ -11,6 +11,7 @@ Prepare AI prompts from infrastructure context.
 """
 
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from llm.sanitizer import Sanitizer
 from utils.path_safety import validate_file_id
@@ -57,8 +58,122 @@ class PromptBuilder:
 
             return json.load(file)
 
+    def _find_history(self, node):
+        """First {"H": [...]} trend array found anywhere in the sanitized
+        context - its location differs by resource type (EC2's nested
+        cloudwatch block vs a first-class Load Balancer/Auto Scaling
+        Group's own top-level metrics), but every metric in one
+        investigation shares the same window/period (utils/
+        time_window.py), so the first one found describes all of them."""
+        if isinstance(node, dict):
+            history = node.get("H")
+            if isinstance(history, list) and history and isinstance(history[0], (list, tuple)):
+                return history
+            for value in node.values():
+                found = self._find_history(value)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for item in node:
+                found = self._find_history(item)
+                if found:
+                    return found
+        return None
+
+    def _parse_label(self, label):
+        """Parses an H timestamp label in either format
+        utils/metric_stats.py::build_metric_payload() can produce -
+        "DD-Mon HH:MM" (multi-day window) or "HH:MM" (same-day window) -
+        trying the date-aware one first since it's the more specific
+        shape. Returns None if label matches neither."""
+        for fmt in ("%d-%b %H:%M", "%H:%M"):
+            try:
+                return datetime.strptime(label, fmt)
+            except (ValueError, TypeError):
+                continue
+        return None
+
+    def _elapsed_minutes(self, earlier_label, later_label):
+        """Minutes from earlier_label to later_label, both H timestamp
+        labels, oldest-first per build_metric_payload()'s own ordering.
+        strptime defaults both to year 1900 - harmless for a same-day
+        "HH:MM" pair, and for "DD-Mon HH:MM" the while-loop below rolls
+        a year forward exactly like the old HH:MM-only day-wrap fix used
+        to, so a window crossing a year boundary (e.g. Dec -> Jan) still
+        comes out positive. Returns None if either label is unparseable."""
+        earlier = self._parse_label(earlier_label)
+        later = self._parse_label(later_label)
+        if earlier is None or later is None:
+            return None
+        while later < earlier:
+            later += timedelta(days=366)
+        return (later - earlier).total_seconds() / 60
+
+    def _format_duration(self, minutes):
+        minutes = int(round(minutes))
+        if minutes < 60:
+            return f"{minutes} minute{'s' if minutes != 1 else ''}"
+        if minutes < 24 * 60:
+            hours, rem = divmod(minutes, 60)
+            text = f"{hours} hour{'s' if hours != 1 else ''}"
+            if rem:
+                text += f" {rem} minute{'s' if rem != 1 else ''}"
+            return text
+        days, rem_minutes = divmod(minutes, 24 * 60)
+        hours = rem_minutes // 60
+        text = f"{days} day{'s' if days != 1 else ''}"
+        if hours:
+            text += f" {hours} hour{'s' if hours != 1 else ''}"
+        return text
+
+    def _describe_history_window(self, context):
+        """The H-field explanation paragraph, computed from the real
+        span/period actually present in this context's own metric
+        history - never a hardcoded assumption. Before this, the prompt
+        always claimed "previous one hour, sampled every five minutes"
+        even when a Single Resource Investigation custom time window
+        (utils/time_window.py) produced a completely different span/
+        period - actively misleading Gemini about how far apart its own
+        samples really are."""
+        history = self._find_history((context or {}).get("context") or {})
+
+        fallback = (
+            "H is the complete history of samples actually collected for "
+            "this investigation's time window (never padded). Each entry "
+            "is [timestamp, value]; index 0 is the oldest sample, the last "
+            "entry is the newest. Read the actual spacing between samples "
+            "from the timestamps themselves rather than assuming any fixed "
+            "interval."
+        )
+        if not history or len(history) < 2:
+            return fallback
+
+        period_minutes = self._elapsed_minutes(history[0][0], history[1][0])
+        span_minutes = self._elapsed_minutes(history[0][0], history[-1][0])
+        if period_minutes is None or span_minutes is None:
+            return fallback
+
+        date_aware = " " in str(history[0][0])
+        timestamp_note = (
+            'timestamp is "DD-Mon HH:MM" in IST'
+            if date_aware
+            else "timestamp is HH:MM in IST"
+        )
+
+        return (
+            f"H is the complete history of samples for this investigation's "
+            f"time window - {self._format_duration(span_minutes)}, sampled "
+            f"every {self._format_duration(period_minutes)} "
+            f"({len(history)} points; never padded when fewer exist). Each "
+            f"entry is [timestamp, value], where {timestamp_note} and "
+            f"represents the local investigation time; index 0 is the "
+            f"oldest sample, the last entry is the newest. Nothing about H "
+            f"has been interpreted for you - it is the raw sequence."
+        )
+
     def build_prompt(self, context):
         context = self.sanitizer.sanitize(context)
+        history_description = self._describe_history_window(context)
         prompt = f"""
 You are an AWS Principal Site Reliability Engineer.
 
@@ -104,15 +219,7 @@ CloudWatch Alarm configured for it right now - that absence is itself
 meaningful and should not be treated as "no threshold exists" in any
 permanent sense, only "none is configured today."
 
-H is the complete history of samples for the previous one hour, sampled
-every five minutes (up to 12 points; fewer if the metric hasn't existed for
-a full hour - never padded). Each entry is [timestamp, value], where
-timestamp is HH:MM and index 0 is the oldest sample, index 1 (the last
-entry) is the newest. Nothing about H has been interpreted for you - it is
-the raw sequence.
-
-All timestamps in metric history are in Asia/Kolkata (IST) and represent
-the local investigation time.
+{history_description}
 
 Analyze the complete historical sequence in H for every metric, not only
 the most recent sample. Determine for each: sustained increases, sustained

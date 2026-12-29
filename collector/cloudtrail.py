@@ -172,15 +172,22 @@ def parse_cloudtrail_event(event):
 # Discover CloudTrail Events
 # =========================================================
 
-def discover_events():
+def discover_events(time_window=None):
+    """time_window (utils/time_window.py): the Single Resource
+    Investigation custom window - None (the default) keeps the
+    existing fixed "previous METRIC_LOOKBACK_MINUTES, ending now"
+    behavior."""
 
     logger.info("Collecting CloudTrail Events...")
 
-    end_time = datetime.now(UTC)
-
-    start_time = end_time - timedelta(
-        minutes=METRIC_LOOKBACK_MINUTES
-    )
+    if time_window is not None:
+        start_time = time_window.start
+        end_time = time_window.end
+    else:
+        end_time = datetime.now(UTC)
+        start_time = end_time - timedelta(
+            minutes=METRIC_LOOKBACK_MINUTES
+        )
 
     response = cloudtrail.lookup_events(
         StartTime=start_time,
@@ -193,9 +200,9 @@ def discover_events():
 # Main Function
 # =========================================================
 
-def main():
+def main(time_window=None):
 
-    events = discover_events()
+    events = discover_events(time_window=time_window)
 
     print(f"\nTotal Events : {len(events)}\n")
 
@@ -256,6 +263,7 @@ def main():
             # failing before it got a chance to overwrite it) would be
             # silently treated as current and mixed into a new run.
             "timestamp": datetime.now(UTC).isoformat(),
+            "requested_time_window": time_window.to_dict() if time_window else None,
             "resources": parsed_events
         }
     )

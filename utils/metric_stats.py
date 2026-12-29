@@ -45,8 +45,18 @@ def build_metric_payload(datapoints, unit, threshold_value=None, threshold_opera
         the metric has no meaningful fixed threshold (e.g. NetworkIn).
 
     Returns {"U", "TH"?, "H"} - H is every datapoint in the window,
-    ordered oldest -> newest, each as [HH:MM, value], never padded when
-    fewer than a full window exist.
+    ordered oldest -> newest, each as [timestamp, value], never padded
+    when fewer than a full window exist.
+
+    timestamp is "HH:MM" when every datapoint falls on the same IST
+    calendar day (the original format, unchanged) - but "DD-Mon HH:MM"
+    when the window spans more than one IST calendar day (the Single
+    Resource Investigation custom time-window feature, utils/
+    time_window.py, allows windows up to months wide). Bare "HH:MM" over
+    a multi-day span would be ambiguous - several points could land on
+    the same time-of-day on different days - so the date is included
+    whenever that ambiguity is actually possible, and left out otherwise
+    to keep the common (short-window) case exactly as it was.
 
     Returns None if datapoints is empty - callers should treat that the
     same as "metric unavailable" (e.g. CloudWatch Agent not installed),
@@ -63,8 +73,14 @@ def build_metric_payload(datapoints, unit, threshold_value=None, threshold_opera
     if threshold_value is not None:
         payload["TH"] = {"V": threshold_value, "OP": threshold_operator}
 
+    spans_multiple_days = (
+        ordered[0]["timestamp"].astimezone(IST).date()
+        != ordered[-1]["timestamp"].astimezone(IST).date()
+    )
+    timestamp_format = "%d-%b %H:%M" if spans_multiple_days else "%H:%M"
+
     payload["H"] = [
-        [point["timestamp"].astimezone(IST).strftime("%H:%M"), round(point["value"], round_digits)]
+        [point["timestamp"].astimezone(IST).strftime(timestamp_format), round(point["value"], round_digits)]
         for point in ordered
     ]
 
@@ -98,10 +114,20 @@ def fetch_metric_datapoints(
     lookback_minutes,
     period_seconds,
     logger=None,
+    end_time=None,
 ):
     """One CloudWatch get_metric_statistics() call -> a list of
     {"timestamp": datetime, "value": float} over the trailing
-    lookback_minutes window at period_seconds granularity.
+    lookback_minutes window at period_seconds granularity, ending at
+    `end_time` (defaults to now).
+
+    end_time is the Single Resource Investigation custom time-window
+    hook (utils/time_window.py) - a caller investigating a past
+    incident passes the window's own end instead of "now," and a
+    lookback_minutes/period_seconds pair derived from that same window
+    (see utils.time_window.select_period_seconds). The default path
+    (no custom window) is unchanged: end_time=None means "now," exactly
+    as before.
 
     Returns [] on any failure (logged via `logger` if given - never
     silently) or when the call succeeds with no datapoints in the
@@ -111,7 +137,7 @@ def fetch_metric_datapoints(
     """
 
     try:
-        end_time = datetime.now(UTC)
+        end_time = end_time or datetime.now(UTC)
         start_time = end_time - timedelta(minutes=lookback_minutes)
 
         response = cloudwatch_client.get_metric_statistics(
@@ -149,6 +175,7 @@ def fetch_metric_stats(
     period_seconds,
     logger=None,
     round_digits=2,
+    end_time=None,
 ):
     """One CloudWatch call -> (latest_value, telemetry_payload).
 
@@ -162,6 +189,9 @@ def fetch_metric_stats(
     the datapoints, and only returns a value when a real CloudWatch
     Alarm matches it.
 
+    end_time: see fetch_metric_datapoints()'s docstring - the Single
+    Resource Investigation custom time-window hook.
+
     Both are None/None when there was no data in the window (whether
     from a real exception or a genuinely empty response) - callers
     should degrade gracefully, never fabricate a value.
@@ -169,7 +199,7 @@ def fetch_metric_stats(
 
     datapoints = fetch_metric_datapoints(
         cloudwatch_client, namespace, metric_name, dimensions, statistic,
-        lookback_minutes, period_seconds, logger=logger,
+        lookback_minutes, period_seconds, logger=logger, end_time=end_time,
     )
 
     if not datapoints:

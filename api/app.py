@@ -36,6 +36,7 @@ Run (from the ai-sre-agent/ project root, same cwd main.py expects):
 """
 
 import json
+from datetime import datetime
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -44,6 +45,7 @@ from pydantic import BaseModel
 
 from api.auth import require_api_key
 from api.investigation_manager import InvestigationBusyError, InvestigationManager
+from utils.time_window import InvalidTimeWindowError, TimeWindow, validate_cloudtrail_age, validate_cloudwatch_age
 from api.cost_explorer_manager import CostExplorerBusyError, CostExplorerManager
 from api.resource_discovery import discover_resources
 from api.follow_up_manager import (
@@ -95,6 +97,14 @@ log_investigation_manager = LogInvestigationManager()
 class ResourceInvestigationRequest(BaseModel):
     resource_type: str
     resource_id: str
+    # Single Resource Investigation's custom time-window feature (see
+    # utils/time_window.py) - both optional, ISO-8601 strings with an
+    # explicit offset/Z. Omitted (the default, and Full Investigation's
+    # only option) keeps every collector's existing fixed-lookback
+    # behavior unchanged. Given together, they bound CloudWatch and
+    # CloudTrail collection to that exact window instead of "now."
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
 
 
 class DeleteExecutionsRequest(BaseModel):
@@ -115,8 +125,25 @@ def start_full_investigation():
 
 @app.post("/investigation/resource")
 def start_resource_investigation(payload: ResourceInvestigationRequest):
+    time_window = None
+
+    if payload.start_time or payload.end_time:
+        if not (payload.start_time and payload.end_time):
+            raise HTTPException(
+                status_code=400,
+                detail="start_time and end_time must both be given, or neither.",
+            )
+        try:
+            start = datetime.fromisoformat(payload.start_time)
+            end = datetime.fromisoformat(payload.end_time)
+            time_window = TimeWindow(start=start, end=end)
+            validate_cloudwatch_age(time_window)
+            validate_cloudtrail_age(time_window)
+        except (ValueError, InvalidTimeWindowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     try:
-        return manager.start_resource(payload.resource_type, payload.resource_id)
+        return manager.start_resource(payload.resource_type, payload.resource_id, time_window=time_window)
     except InvestigationBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 

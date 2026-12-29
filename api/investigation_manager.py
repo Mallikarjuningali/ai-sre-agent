@@ -78,11 +78,11 @@ class InvestigationManager:
         thread.start()
         return self._start_response(run_id)
 
-    def start_resource(self, resource_type: str, resource_id: str) -> dict:
+    def start_resource(self, resource_type: str, resource_id: str, time_window=None) -> dict:
         run_id = self._claim_run_id(resource_type=resource_type, resource_id=resource_id)
         thread = threading.Thread(
             target=self._execute_resource,
-            args=(run_id, resource_id),
+            args=(run_id, resource_id, time_window),
             daemon=True,
         )
         thread.start()
@@ -264,7 +264,7 @@ class InvestigationManager:
             logger.exception(exc)
             self._finish(run_id, "FAILED", error=str(exc))
 
-    def _execute_resource(self, run_id: str, resource_id: str):
+    def _execute_resource(self, run_id: str, resource_id: str, time_window=None):
         on_progress = self._make_progress_callback(run_id)
 
         # Analyzer.run() (single-resource) never writes an ExecutionSummary
@@ -287,23 +287,32 @@ class InvestigationManager:
             # an identity-only skeleton entry instead of a full fleet
             # re-collection. See each collector's main()/collect_*
             # docstring for the detailed rationale.
+            #
+            # time_window (utils/time_window.py): the Single Resource
+            # Investigation custom window - None (no custom window
+            # given) keeps every collector's existing fixed-lookback
+            # default. Full Investigation (_execute_full above) never
+            # has one; this parameter only exists on this method.
             on_progress("COLLECTING_METRICS", 2, resource_id)
             self._run_collector_isolated(
-                "cloudwatch", cloudwatch_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id
+                "cloudwatch", cloudwatch_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id,
+                time_window=time_window,
             )
 
             on_progress("COLLECTING_METRICS", 5, resource_id)
             self._run_collector_isolated(
-                "alb", alb_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id
+                "alb", alb_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id,
+                time_window=time_window,
             )
 
             on_progress("COLLECTING_METRICS", 8, resource_id)
             self._run_collector_isolated(
-                "autoscaling", autoscaling_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id
+                "autoscaling", autoscaling_collector.main, alarm_lookup=alarm_lookup, resource_id=resource_id,
+                time_window=time_window,
             )
 
             on_progress("COLLECTING_METRICS", 10, resource_id)
-            self._run_collector_isolated("cloudtrail", cloudtrail_collector.main)
+            self._run_collector_isolated("cloudtrail", cloudtrail_collector.main, time_window=time_window)
 
             analyzer = Analyzer()
             context_filename = f"{resource_id}.json"

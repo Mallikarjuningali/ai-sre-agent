@@ -199,7 +199,7 @@ class TestLogInvestigationRoutesAsync(unittest.TestCase):
         self.patcher.set(lim, "find_run_id_for", lambda *a, **k: None)
         self.patcher.set(lim, "load_run_summaries", lambda: [])
         self.patcher.set(lim, "mtime_dt", lambda p: None)
-        self.patcher.set(lim, "_fetch_ec2_events", lambda *a, **k: ([], "unavailable", "stub: no log source", []))
+        self.patcher.set(lim, "_fetch_ec2_events", lambda *a, **k: ([], "unavailable", "stub: no log source", [], False))
         self.patcher.set(lim.log_investigation_store, "save_result", lambda **k: None)
 
         from llm.llm_engine import LLMEngine

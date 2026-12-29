@@ -133,6 +133,19 @@ FOLLOW_UP_GEMINI_CACHE_TTL_SECONDS = 3600
 # collector/autoscaling.py, collector/cloudtrail.py, or
 # api/investigation_manager.py.
 
+# Hard ceiling on how far back "Investigate Logs" will ever look - a
+# genuinely different limit from the Single Resource Investigation custom
+# time window's own CloudWatch/CloudTrail age caps (utils/time_window.py,
+# 455/90 days): raw log/access-log volume for a wide range is far too
+# large to fetch and reason over in one pass (see the design discussion
+# this cap came out of), so this feature refuses outright - with a clear
+# message - rather than attempt a wide-range scan at all. Checked against
+# the ORIGINAL metric investigation's own requested_time_window (see
+# collector/cloudwatch.py etc. and context/context_builder.py), never
+# against a value reverse-engineered from a metric's own "HH:MM"-only
+# timestamps, which would be unreliable for anything over a day old.
+MAX_LOG_INVESTIGATION_AGE_DAYS = 7
+
 # Buffer added before/after the single derived incident_time (see
 # utils/incident_window.py::resolve_analysis_window - incident_time +/-
 # these values, never "earliest breach - buffer" through "latest breach +
@@ -210,6 +223,42 @@ LOG_MAX_REPRESENTATIVE_EVENTS = 15
 # FOLLOW_UP_TIMELINE_MAX_EVENTS's bounding rationale for a different
 # evidence source.
 LOG_MAX_TIMELINE_EVENTS = 20
+
+# =========================================================
+# Log Investigation - Gemini-generated CloudWatch Logs Insights query
+# =========================================================
+# Closes the "vocabulary gap" the fixed _RELEVANCE_CATEGORIES keyword
+# table (context/log_evidence_builder.py) can't: Gemini reads the
+# EXISTING report's root_cause/summary/evidence and proposes a search
+# condition in its own words (e.g. "OutOfMemoryError", a process name
+# mentioned in the evidence) - something a literal keyword extractor
+# never would. Gemini is only ever allowed to write the `filter`
+# condition inside a fixed query skeleton (see
+# utils/log_insights_query.py) - never the log group, time range, sort,
+# or result limit, all of which stay fully under this code's own
+# control. The returned condition is validated against a strict
+# allowlist (utils/log_insights_query.py::validate_filter_expression)
+# before it is ever sent to AWS; anything that fails validation falls
+# back to the existing literal-keyword relevance tokens instead of
+# running an unvalidated string against a real AWS API.
+
+# Hard cap on the LENGTH of the filter condition Gemini may return - a
+# genuine search condition is always short; anything longer is already
+# suspicious and gets rejected before validation even inspects its
+# content.
+LOG_QUERY_FILTER_MAX_LENGTH = 300
+
+# The `limit` clause in the fixed query skeleton - set by this code,
+# never by Gemini's output, same bounding rationale as LOG_MAX_RAW_EVENTS
+# but scoped to one Logs Insights query specifically.
+LOG_INSIGHTS_QUERY_LIMIT = 1000
+
+# How long start_query()/get_query_results() is polled for before giving
+# up and falling back to the existing flat-fetch path - Logs Insights
+# queries are normally fast, but this must never let one slow query hang
+# a Log Investigation indefinitely.
+LOG_INSIGHTS_POLL_TIMEOUT_SECONDS = 30
+LOG_INSIGHTS_POLL_INTERVAL_SECONDS = 1.0
 
 # Final hard cap on the serialized Log Evidence Package's size in bytes,
 # checked right before sanitization/prompting - a last safety net after

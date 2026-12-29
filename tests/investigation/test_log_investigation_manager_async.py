@@ -15,11 +15,16 @@ exception -> error_status mapping are under test here.
 import json
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 from tests.cost_explorer import _helpers as h  # noqa: F401 - sys.path + datetime.UTC shim
 
-from api.log_investigation_manager import LogInvestigationManager
+from api.log_investigation_manager import (
+    LogInvestigationManager,
+    LogInvestigationWindowTooOldError,
+    _reject_if_window_too_old,
+)
 
 
 def _wait_for_terminal(manager, job_id, timeout=5.0):
@@ -81,7 +86,7 @@ class TestLogInvestigationManagerAsync(unittest.TestCase):
         # heavier event-reduction path entirely, same as a real resource
         # with no wired log source (see the "unavailable" case already
         # observed live for this app).
-        self.patcher.set(lim, "_fetch_ec2_events", lambda *a, **k: ([], "unavailable", "stub: no log source", []))
+        self.patcher.set(lim, "_fetch_ec2_events", lambda *a, **k: ([], "unavailable", "stub: no log source", [], False))
         self.patcher.set(lim.log_investigation_store, "save_result", _save_result)
 
         from llm.llm_engine import LLMEngine
@@ -158,6 +163,55 @@ class TestLogInvestigationManagerAsync(unittest.TestCase):
 
     def test_get_job_status_unknown_job_id_returns_none(self):
         self.assertIsNone(self.manager.get_job_status("does-not-exist"))
+
+    def test_window_older_than_seven_days_surfaces_as_failed_400(self):
+        old_start = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        self.patcher.set(
+            self.lim, "_read_json",
+            lambda p: _report() if "reports" in str(p) else {
+                "resource_type": "EC2", "instance_id": "i-0abc",
+                "context": {"requested_time_window": {"start": old_start, "end": old_start}},
+            },
+        )
+        result = self.manager.start_investigate("run_1__i-0abc")
+        final = _wait_for_terminal(self.manager, result["job_id"])
+        self.assertEqual(final["status"], "FAILED")
+        self.assertEqual(final["error_status"], 400)
+        self.assertIn("7 days", final["error"])
+
+    def test_window_within_seven_days_still_completes(self):
+        recent_start = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        self.patcher.set(
+            self.lim, "_read_json",
+            lambda p: _report() if "reports" in str(p) else {
+                "resource_type": "EC2", "instance_id": "i-0abc",
+                "context": {"requested_time_window": {"start": recent_start, "end": recent_start}},
+            },
+        )
+        result = self.manager.start_investigate("run_1__i-0abc")
+        final = _wait_for_terminal(self.manager, result["job_id"])
+        self.assertEqual(final["status"], "COMPLETED")
+
+
+class TestRejectIfWindowTooOld(unittest.TestCase):
+    """Direct unit tests for _reject_if_window_too_old() - the function
+    the async flow above exercises end-to-end; these isolate its own
+    boundary behavior without any threading/job machinery."""
+
+    def test_no_requested_time_window_passes(self):
+        _reject_if_window_too_old({"context": {}})  # must not raise
+
+    def test_missing_context_key_passes(self):
+        _reject_if_window_too_old({})  # must not raise
+
+    def test_window_exactly_at_cap_passes(self):
+        start = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        _reject_if_window_too_old({"context": {"requested_time_window": {"start": start}}})
+
+    def test_window_past_cap_raises(self):
+        start = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        with self.assertRaises(LogInvestigationWindowTooOldError):
+            _reject_if_window_too_old({"context": {"requested_time_window": {"start": start}}})
 
 
 if __name__ == "__main__":

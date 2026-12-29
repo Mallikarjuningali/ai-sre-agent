@@ -58,7 +58,7 @@ class TestCloudwatchResourceScoping(unittest.TestCase):
              patch.object(cw_mod, "get_cloudwatch_alarms", return_value=[]), \
              patch.object(cw_mod, "collect_instance_metrics") as mock_collect:
 
-            mock_collect.side_effect = lambda instance, alarm_lookup: {"InstanceId": instance["InstanceId"]}
+            mock_collect.side_effect = lambda instance, alarm_lookup, **kwargs: {"InstanceId": instance["InstanceId"]}
 
             cw_mod.collect_cloudwatch_data(MagicMock())
 

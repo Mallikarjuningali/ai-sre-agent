@@ -25,7 +25,8 @@ from __future__ import annotations
 
 import html
 import time
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time, timezone
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -37,6 +38,15 @@ from services import InvestigationActionError, ResourceDiscoveryActionError
 
 _SESSION_KEY = "launch_active_run"
 _ERROR_KEY = "launch_error"
+
+# Single Resource Investigation's custom time-window feature (backend:
+# utils/time_window.py / POST /investigation/resource's optional
+# start_time/end_time). Date/time inputs are taken in this timezone -
+# matching api/investigation_manager.py's IST and utils/logger.py's
+# default LOG_TIMEZONE, the timezone the rest of this app already
+# assumes for anything shown to an operator - then converted to a UTC
+# ISO string before being sent to the API.
+_INPUT_TZ = ZoneInfo("Asia/Kolkata")
 
 # Live-refreshed resource inventory (see _refresh_resources) - kept in
 # session_state, separate from ResourceService's resources.json-backed
@@ -255,6 +265,8 @@ def _render_resource_card(services) -> None:
         )
         selected_resource = options[selected_label]
 
+    time_window, window_error = _render_time_window_picker()
+
     st.markdown(f'<div class="ao-mode-stats-row">{_mini_stat("Estimated Time", "30 sec – 2 min")}</div>', unsafe_allow_html=True)
     st.markdown("<div style='height:0.4rem'></div>", unsafe_allow_html=True)
 
@@ -263,9 +275,71 @@ def _render_resource_card(services) -> None:
         key="launch_start_resource",
         type="primary",
         width="stretch",
-        disabled=selected_resource is None,
+        disabled=selected_resource is None or window_error is not None,
     ):
-        _start_resource(services, resource_type, selected_resource)
+        _start_resource(services, resource_type, selected_resource, time_window)
+
+
+def _render_time_window_picker() -> tuple[tuple[str, str] | None, str | None]:
+    """An optional custom (start, end) window for this one investigation -
+    Single Resource Investigation only, per the user's own scoping
+    decision; Full Investigation always uses the backend's existing
+    fixed lookback. Collapsed and off by default so the common case
+    (no custom window) looks exactly like it did before this existed.
+
+    Returns ((start_iso, end_iso) in UTC or None, error_message or None).
+    An error blocks the Start button entirely rather than silently
+    falling back to "no custom window" - an operator who turned this on
+    expecting a specific past period investigated should never get "now"
+    instead without being told.
+    """
+    with st.expander("Custom time window (optional)", expanded=False):
+        use_custom = st.checkbox(
+            "Investigate a specific past time period instead of the default lookback",
+            key="launch_use_custom_window",
+        )
+
+        if not use_custom:
+            return None, None
+
+        now_ist = datetime.now(_INPUT_TZ)
+        col1, col2 = st.columns(2)
+
+        with col1:
+            st.caption("Start")
+            start_date = st.date_input("Start date", value=now_ist.date(), key="launch_window_start_date")
+            start_time_val = st.time_input("Start time (IST)", value=dt_time(now_ist.hour, 0), key="launch_window_start_time")
+
+        with col2:
+            st.caption("End")
+            end_date = st.date_input("End date", value=now_ist.date(), key="launch_window_end_date")
+            end_time_val = st.time_input("End time (IST)", value=now_ist.time().replace(second=0, microsecond=0), key="launch_window_end_time")
+
+        start_dt = datetime.combine(start_date, start_time_val, tzinfo=_INPUT_TZ)
+        end_dt = datetime.combine(end_date, end_time_val, tzinfo=_INPUT_TZ)
+
+        if end_dt <= start_dt:
+            error = "End time must be after start time."
+            st.markdown(
+                f'<div class="ao-launch-error">{svg_icon("alert-triangle", size=14, color="#fca5a5")}'
+                f"<span>{html.escape(error)}</span></div>",
+                unsafe_allow_html=True,
+            )
+            return None, error
+
+        if start_dt > datetime.now(timezone.utc):
+            error = "Start time cannot be in the future."
+            st.markdown(
+                f'<div class="ao-launch-error">{svg_icon("alert-triangle", size=14, color="#fca5a5")}'
+                f"<span>{html.escape(error)}</span></div>",
+                unsafe_allow_html=True,
+            )
+            return None, error
+
+        return (
+            start_dt.astimezone(timezone.utc).isoformat(),
+            end_dt.astimezone(timezone.utc).isoformat(),
+        ), None
 
 
 def _refresh_resources(services) -> None:
@@ -326,9 +400,12 @@ def _start_full(services) -> None:
     _enter_running_state(mode="full", label="Full Infrastructure", result=result)
 
 
-def _start_resource(services, resource_type: str, resource: dict) -> None:
+def _start_resource(services, resource_type: str, resource: dict, time_window: tuple[str, str] | None = None) -> None:
+    start_time, end_time = time_window if time_window else (None, None)
     try:
-        result = services.investigation.start_resource_investigation(resource_type, resource["id"])
+        result = services.investigation.start_resource_investigation(
+            resource_type, resource["id"], start_time=start_time, end_time=end_time
+        )
     except InvestigationActionError as exc:
         st.session_state[_ERROR_KEY] = str(exc)
         st.rerun()

@@ -508,142 +508,169 @@ code { background: var(--bg-elevated) !important; color: #c4b5fd !important; bor
 .ao-section-header-subtitle { font-size: 13px; color: var(--text-secondary); margin-top: 3px; }
 
 /* -------------------------------------------------------------------- */
-/* Investigation launcher — mode selection cards                        */
+/* Investigation launcher — mode selection cards (minimal)              */
 /* -------------------------------------------------------------------- */
 
-/* The two "Full Infrastructure" / "Single Resource" cards are the primary
-   action on the page, so they get more presence than a standard .ao-card:
-   larger padding, a stronger hover lift, and an accent-tinted border glow. */
+/* Flat cards: thin border, no shadow/gradient/lift. Hover only nudges
+   the border a shade lighter — no glow, no motion. */
 div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_full > div,
 div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_resource > div {
-  padding: 1.5rem 1.6rem !important;
-  border-radius: var(--radius-lg) !important;
-  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+  padding: 1.6rem 1.7rem !important;
+  border-radius: 10px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  transition: border-color 0.15s ease;
+  height: 100%;
 }
 
 div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_full:hover > div,
 div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_resource:hover > div {
-  border-color: var(--accent-soft-border) !important;
-  box-shadow: 0 4px 24px rgba(124, 108, 246, 0.1), var(--shadow-card);
-  transform: translateY(-2px);
+  border-color: var(--text-muted) !important;
+  box-shadow: none !important;
+  transform: none !important;
 }
 
-.ao-mode-card-header { display: flex; align-items: center; gap: 12px; margin-bottom: 0.9rem; }
+/* The "Full Infrastructure" and "Single Resource" cards hold very
+   different amounts of content (a checklist vs. selects + an optional
+   custom-window expander), so without this they end up different
+   heights and their "Start Investigation" buttons don't line up.
+   Stretch both cards to the row's tallest one, then pin each card's
+   own last element (always its Start button) to the bottom. */
+div[data-testid="stHorizontalBlock"]:has(> div .st-key-mode_card_full) {
+  align-items: stretch;
+}
+div[data-testid="stHorizontalBlock"]:has(> div .st-key-mode_card_full) > div[data-testid="column"] {
+  display: flex;
+}
+div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_full,
+div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_resource {
+  width: 100%;
+}
+div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_full > div > div[data-testid="stVerticalBlock"],
+div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_resource > div > div[data-testid="stVerticalBlock"] {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+/* No icon badge box — just a plain glyph next to the title. */
+.ao-mode-card-header { display: flex; align-items: center; gap: 10px; margin-bottom: 1rem; }
 .ao-mode-icon {
-  width: 42px; height: 42px; border-radius: 11px; flex-shrink: 0;
+  width: auto; height: auto; border-radius: 0; flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;
+  background: transparent !important;
 }
-.ao-mode-icon-accent { background: var(--accent-soft); color: var(--accent-hover); }
-.ao-mode-icon-blue { background: var(--blue-soft); color: var(--blue); }
-.ao-mode-title { font-size: 17px; font-weight: 700; color: var(--text-primary); line-height: 1.25; }
+.ao-mode-icon-accent { color: var(--text-secondary); }
+.ao-mode-icon-blue { color: var(--text-secondary); }
+.ao-mode-title { font-size: 16px; font-weight: 600; color: var(--text-primary); line-height: 1.25; }
 .ao-mode-tag {
-  font-size: 11px; font-weight: 600; color: var(--text-muted);
-  text-transform: uppercase; letter-spacing: 0.05em; margin-top: 1px;
+  font-size: 10.5px; font-weight: 500; color: var(--text-muted);
+  text-transform: uppercase; letter-spacing: 0.06em; margin-top: 1px;
 }
-.ao-mode-desc { font-size: 13.5px; color: var(--text-secondary); line-height: 1.55; margin-bottom: 1.1rem; }
+.ao-mode-desc { font-size: 13.5px; color: var(--text-secondary); line-height: 1.55; margin-bottom: 1.2rem; }
 
-.ao-mode-stats-row { display: flex; gap: 10px; margin-bottom: 1.1rem; }
+/* Plain label/value pairs separated by thin dividers — no boxed tiles. */
+.ao-mode-stats-row { display: flex; gap: 0; margin-bottom: 1.2rem; border-top: 1px solid var(--border-subtle); padding-top: 0.75rem; }
 .ao-mode-stat {
   flex: 1; min-width: 0;
-  background: var(--bg-elevated); border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm); padding: 0.6rem 0.75rem;
+  padding: 0 0.9rem;
+  border-left: 1px solid var(--border-subtle);
 }
-.ao-mode-stat-label { font-size: 10.5px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; }
-.ao-mode-stat-value { font-size: 14px; font-weight: 700; color: var(--text-primary); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ao-mode-stat:first-child { padding-left: 0; border-left: none; }
+.ao-mode-stat-label { font-size: 10.5px; font-weight: 500; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.ao-mode-stat-value { font-size: 13.5px; font-weight: 600; color: var(--text-primary); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.ao-mode-checklist-label { font-size: 11px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.5rem; }
-.ao-mode-checklist { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 1.1rem; }
-.ao-mode-checklist-item { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text-primary); }
-.ao-mode-checklist-item .ao-check { color: var(--green); font-weight: 700; font-size: 12px; }
+.ao-mode-checklist-label { font-size: 10.5px; font-weight: 500; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.6rem; }
+.ao-mode-checklist { display: flex; flex-wrap: wrap; gap: 7px 16px; margin-bottom: 1.2rem; }
+.ao-mode-checklist-item { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-secondary); }
+.ao-mode-checklist-item .ao-check { color: var(--text-muted); font-weight: 400; font-size: 12px; }
 
+/* Warnings/errors: a plain left rule instead of a filled, bordered box. */
 .ao-mode-warning {
   display: flex; align-items: flex-start; gap: 8px;
-  background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.3);
-  border-radius: var(--radius-sm); padding: 0.65rem 0.85rem;
-  font-size: 12.5px; color: #fcd34d; line-height: 1.45; margin-bottom: 1.1rem;
+  background: transparent; border: none; border-left: 2px solid var(--amber, #f59e0b);
+  border-radius: 0; padding: 0.1rem 0 0.1rem 0.75rem;
+  font-size: 12.5px; color: var(--text-secondary); line-height: 1.5; margin-bottom: 1.2rem;
 }
 .ao-mode-warning svg { flex-shrink: 0; margin-top: 1px; }
 
 .ao-launch-error {
   display: flex; align-items: center; gap: 8px;
-  background: var(--red-soft); border: 1px solid rgba(239, 68, 68, 0.3);
-  border-radius: var(--radius-sm); padding: 0.65rem 0.9rem;
-  font-size: 12.5px; color: #fca5a5; margin-top: 0.9rem;
+  background: transparent; border: none; border-left: 2px solid #ef4444;
+  border-radius: 0; padding: 0.1rem 0 0.1rem 0.75rem;
+  font-size: 12.5px; color: var(--text-secondary); margin-top: 1rem;
 }
 
 /* Mode-card buttons sit right under the content with no extra Streamlit
-   gap above them. */
+   gap above them, and (via the stretched card above) always end up
+   flush with the bottom of the taller of the two cards. */
 div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_full .stButton,
 div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_resource .stButton {
   margin-top: 0.3rem;
 }
+div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_full > div > div[data-testid="stVerticalBlock"] > div[data-testid="stElementContainer"]:last-child,
+div[data-testid="stVerticalBlockBorderWrapper"].st-key-mode_card_resource > div > div[data-testid="stVerticalBlock"] > div[data-testid="stElementContainer"]:last-child {
+  margin-top: auto;
+  padding-top: 0.3rem;
+}
 
 /* -------------------------------------------------------------------- */
-/* Investigation launcher — running state / progress panel              */
+/* Investigation launcher — running state / progress panel (minimal)    */
 /* -------------------------------------------------------------------- */
 
 div[data-testid="stVerticalBlockBorderWrapper"].st-key-progress_panel > div {
-  padding: 1.5rem 1.7rem !important;
-  border-radius: var(--radius-lg) !important;
-  border-color: var(--accent-soft-border) !important;
+  padding: 1.6rem 1.7rem !important;
+  border-radius: 10px !important;
+  background: transparent !important;
+  box-shadow: none !important;
 }
 
-.ao-progress-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.2rem; }
-.ao-progress-header-left { display: flex; align-items: center; gap: 12px; }
+.ao-progress-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.3rem; }
+.ao-progress-header-left { display: flex; align-items: center; gap: 10px; }
 .ao-progress-icon {
-  width: 38px; height: 38px; border-radius: 10px; flex-shrink: 0;
+  width: auto; height: auto; border-radius: 0; flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;
-  background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+  background: transparent; border: none;
 }
-.ao-progress-title { font-size: 16px; font-weight: 700; color: var(--text-primary); }
+.ao-progress-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
 .ao-progress-subtitle { font-size: 12.5px; color: var(--text-secondary); margin-top: 2px; }
 
+/* Static dot, no pulse animation. */
 .ao-pulse-dot {
-  width: 10px; height: 10px; border-radius: 50%;
+  width: 8px; height: 8px; border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 0 0 rgba(124, 108, 246, 0.55);
-  animation: ao-pulse 1.6s ease-out infinite;
-}
-@keyframes ao-pulse {
-  0%   { box-shadow: 0 0 0 0 rgba(124, 108, 246, 0.55); }
-  70%  { box-shadow: 0 0 0 9px rgba(124, 108, 246, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(124, 108, 246, 0); }
 }
 
 .ao-progress-bar-row { display: flex; align-items: center; gap: 12px; }
 .ao-progress-bar-track {
-  flex: 1; height: 10px; border-radius: 999px; background: var(--bg-elevated);
+  flex: 1; height: 4px; border-radius: 999px; background: var(--border-subtle);
   overflow: hidden; position: relative;
 }
+/* Flat fill, no gradient/shimmer. */
 .ao-progress-bar-fill {
   height: 100%; border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent), #a78bfa);
-  background-size: 200% 100%;
+  background: var(--accent);
   transition: width 0.6s ease;
-  animation: ao-shimmer 2.2s linear infinite;
 }
-@keyframes ao-shimmer {
-  0%   { background-position: 0% 0; }
-  100% { background-position: -200% 0; }
-}
-.ao-progress-percent { font-size: 13px; font-weight: 700; color: var(--text-primary); min-width: 38px; text-align: right; }
-.ao-progress-phase-label { font-size: 12.5px; color: var(--text-secondary); margin-top: 0.6rem; margin-bottom: 1.2rem; }
+.ao-progress-percent { font-size: 12.5px; font-weight: 600; color: var(--text-secondary); min-width: 38px; text-align: right; }
+.ao-progress-phase-label { font-size: 12.5px; color: var(--text-secondary); margin-top: 0.7rem; margin-bottom: 1.3rem; }
 
+/* Phase stepper simplified to small flat dots + a thin connecting line,
+   no colored glow or pulse on the active step. */
 .ao-phase-stepper { display: flex; align-items: flex-start; margin-bottom: 0.4rem; }
 .ao-phase-step { display: flex; flex-direction: column; align-items: center; gap: 6px; flex: 0 0 auto; width: 84px; }
 .ao-phase-dot {
-  width: 26px; height: 26px; border-radius: 50%; flex-shrink: 0;
+  width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;
-  font-size: 12px; font-weight: 700; color: var(--text-muted);
-  background: var(--bg-elevated); border: 2px solid var(--border-strong);
-  transition: all 0.2s ease;
+  font-size: 10px; font-weight: 600; color: var(--text-muted);
+  background: transparent; border: 1.5px solid var(--border-subtle);
 }
-.ao-phase-step-done .ao-phase-dot { background: var(--green); border-color: var(--green); color: #06280f; }
-.ao-phase-step-active .ao-phase-dot { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-hover); animation: ao-pulse 1.6s ease-out infinite; }
+.ao-phase-step-done .ao-phase-dot { background: transparent; border-color: var(--text-secondary); color: var(--text-secondary); }
+.ao-phase-step-active .ao-phase-dot { background: transparent; border-color: var(--accent); color: var(--accent); }
 .ao-phase-label { font-size: 10.5px; text-align: center; color: var(--text-muted); line-height: 1.3; }
-.ao-phase-step-done .ao-phase-label, .ao-phase-step-active .ao-phase-label { color: var(--text-secondary); font-weight: 600; }
-.ao-phase-connector { flex: 1 1 auto; height: 2px; background: var(--border-subtle); margin-top: 13px; min-width: 8px; }
-.ao-phase-connector-done { background: var(--green); }
+.ao-phase-step-done .ao-phase-label, .ao-phase-step-active .ao-phase-label { color: var(--text-secondary); font-weight: 500; }
+.ao-phase-connector { flex: 1 1 auto; height: 1px; background: var(--border-subtle); margin-top: 9px; min-width: 8px; }
+.ao-phase-connector-done { background: var(--text-secondary); }
 
 /* Row-level "Open Report" style link (History page) */
 .ao-link-btn {

@@ -13,6 +13,8 @@ from .execution_service import ExecutionActionError, ExecutionService
 from .cost_explorer_service import CostExplorerActionError, CostExplorerService, CostRefreshService
 from .follow_up_service import FollowUpActionError, FollowUpService
 from .log_investigation_service import LogInvestigationActionError, LogInvestigationService
+from .remediation_service import RemediationActionError, RemediationService
+from .run_command_service import RunCommandActionError, RunCommandService
 from .bootstrap import Services, build_services
 
 __all__ = [
@@ -41,6 +43,10 @@ __all__ = [
     "FollowUpActionError",
     "LogInvestigationService",
     "LogInvestigationActionError",
+    "RemediationService",
+    "RemediationActionError",
+    "RunCommandService",
+    "RunCommandActionError",
     "Services",
     "build_services",
 ]

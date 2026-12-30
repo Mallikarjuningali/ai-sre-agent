@@ -13,9 +13,11 @@ from .follow_up_service import FollowUpService, get_follow_up_backend
 from .history_service import HistoryService
 from .investigation_service import InvestigationService, get_investigation_backend
 from .log_investigation_service import LogInvestigationService, get_log_investigation_backend
+from .remediation_service import RemediationService, get_remediation_backend
 from .report_service import ReportService
 from .resource_service import ResourceService
 from .resource_discovery_service import ResourceDiscoveryService, get_resource_discovery_backend
+from .run_command_service import RunCommandService, get_run_command_backend
 from .summary_service import SummaryService
 
 
@@ -35,6 +37,8 @@ class Services:
     cost_refresh: CostRefreshService
     follow_up: FollowUpService
     log_investigation: LogInvestigationService
+    remediation: RemediationService
+    run_command: RunCommandService
 
 
 def build_services(config: AppConfig) -> Services:
@@ -55,4 +59,6 @@ def build_services(config: AppConfig) -> Services:
         cost_refresh=CostRefreshService(get_cost_explorer_backend(config)),
         follow_up=FollowUpService(get_follow_up_backend(config)),
         log_investigation=LogInvestigationService(get_log_investigation_backend(config)),
+        remediation=RemediationService(get_remediation_backend(config)),
+        run_command=RunCommandService(get_run_command_backend(config)),
     )

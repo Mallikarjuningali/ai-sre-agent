@@ -11,6 +11,7 @@ NAV_ITEMS = [
     ("history", "Execution History", ":material/history:"),
     ("analytics", "Analytics", ":material/monitoring:"),
     ("cost_explorer", "Cost Explorer", ":material/payments:"),
+    ("run_command", "Run Command", ":material/terminal:"),
     ("settings", "Settings", ":material/settings:"),
 ]
 

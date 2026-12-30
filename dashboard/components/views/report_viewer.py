@@ -12,7 +12,7 @@ import html
 
 import streamlit as st
 
-from services import FollowUpActionError, LogInvestigationActionError
+from services import FollowUpActionError, LogInvestigationActionError, RemediationActionError
 
 from ..badges import new_badge, severity_badge, status_badge
 from ..cards import card, card_title, empty_state
@@ -25,6 +25,18 @@ _EXPANDED_KEY = "report_viewer_expanded_id"
 _FOLLOW_UP_ERROR_KEY = "report_viewer_follow_up_error"
 _LOG_INVESTIGATION_ERROR_KEY = "report_viewer_log_investigation_error"
 _LOG_INVESTIGATION_SUPPORTED_TYPES = ("EC2 Instance", "Load Balancer", "Auto Scaling Group")
+_REMEDIATION_ERROR_KEY = "report_viewer_remediation_error"
+# Only EC2/ASG have a meaningful target for the 4 fixed remediation
+# actions (see api/remediation_manager.py's own _SUPPORTED_RESOURCE_TYPES) -
+# a Load Balancer is deliberately excluded here too, unlike Log
+# Investigation above which does support it as a log SOURCE.
+_REMEDIATION_SUPPORTED_TYPES = ("EC2 Instance", "Auto Scaling Group")
+_REMEDIATION_ACTION_LABELS = {
+    "restart_service": "Restart service",
+    "reboot_instance": "Reboot instance",
+    "scale_asg": "Scale Auto Scaling Group",
+    "clear_disk_space": "Clear disk space",
+}
 
 # Async job tracking (issue #8) - "Ask"/"Investigate Logs" used to block
 # the whole Streamlit session inside st.spinner() for the full ~60s/90s
@@ -36,6 +48,8 @@ _LOG_INVESTIGATION_SUPPORTED_TYPES = ("EC2 Instance", "Load Balancer", "Auto Sca
 # log-investigation instead of per investigation run.
 _FOLLOW_UP_JOB_KEY = "report_viewer_follow_up_job"
 _LOG_INVESTIGATION_JOB_KEY = "report_viewer_log_investigation_job"
+_REMEDIATION_PROPOSE_JOB_KEY = "report_viewer_remediation_propose_job"
+_REMEDIATION_APPROVE_JOB_KEY = "report_viewer_remediation_approve_job"
 
 
 def render(services, config) -> None:
@@ -111,6 +125,9 @@ def render(services, config) -> None:
 
             st.markdown("<div style='height:0.9rem'></div>", unsafe_allow_html=True)
             _render_log_investigation_card(services, run_id, report, report_key)
+
+            st.markdown("<div style='height:0.9rem'></div>", unsafe_allow_html=True)
+            _render_remediation_card(services, run_id, report, report_key)
 
             st.markdown("<div style='height:0.9rem'></div>", unsafe_allow_html=True)
             _render_follow_up_card(services, run_id, report, report_key)
@@ -817,6 +834,329 @@ def _log_investigation_pending_fragment(services, report_key: str, job_key: str)
     # itself saved it); drop the job and let the normal render path above
     # pick it up via get_results() on the next rerun, exactly as before.
     st.session_state.pop(job_key, None)
+    st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Remediation actions - propose (Gemini, read-only) -> approve & run (the
+# ONLY path that mutates AWS) / reject (audit-trail only). Mirrors the Log
+# Investigation card above exactly for the async job-poll plumbing; see
+# api/remediation_manager.py's module docstring for the full lifecycle and
+# why every step is persisted to a growing history instead of a single
+# latest result.
+# ---------------------------------------------------------------------------
+
+def _remediation_status_badge(status: str) -> str:
+    """Same rendering as badges.status_badge(), but with this feature's
+    own proposal-lifecycle statuses mapped onto the existing status-dot
+    color kinds - proposed/approved read as "in progress", executed as
+    success, execution_failed as failure, rejected as a neutral warning."""
+    kind = {
+        "proposed": "running", "approved": "running",
+        "executed": "completed", "execution_failed": "failed", "rejected": "warning",
+    }.get(status, "neutral")
+    label = html.escape(str(status or "unknown").upper())
+    return f'<span class="ao-badge ao-badge-{kind}">{label}</span>'
+
+
+def _render_remediation_card(services, run_id: str, report: dict, report_key: str) -> None:
+    investigation_id = _investigation_id_for(run_id, report)
+
+    with card():
+        card_title("Remediation Actions", "AI-proposed, human-approved actions to resolve this issue")
+
+        if not investigation_id or report.get("resource_type") not in _REMEDIATION_SUPPORTED_TYPES:
+            empty_state(
+                "Remediation isn't available for this resource",
+                "Only EC2 Instance and Auto Scaling Group resources support remediation actions.",
+                "🛠️",
+            )
+            return
+
+        error = st.session_state.pop(f"{_REMEDIATION_ERROR_KEY}_{report_key}", None)
+        if error:
+            st.error(error)
+
+        propose_job_key = f"{_REMEDIATION_PROPOSE_JOB_KEY}_{report_key}"
+        if st.session_state.get(propose_job_key):
+            # A propose job is already in flight - poll it instead of
+            # showing stale history/the button underneath it.
+            _remediation_propose_pending_fragment(services, report_key, propose_job_key)
+            return
+
+        approve_job_key = f"{_REMEDIATION_APPROVE_JOB_KEY}_{report_key}"
+        if st.session_state.get(approve_job_key):
+            _remediation_approve_pending_fragment(services, report_key, approve_job_key)
+            return
+
+        try:
+            history_data = services.remediation.get_history(investigation_id)
+        except RemediationActionError as exc:
+            st.info(str(exc))
+            history_data = {"proposals": []}
+
+        proposals = history_data.get("proposals") or []
+
+        # The most recent still-"proposed" record (if any) is the one
+        # actionable item - everything else is read-only history. Since
+        # reject()/approve_and_execute() both move a proposal OUT of
+        # "proposed" the moment it's decided, there is at most one
+        # pending proposal at a time (the server itself never creates a
+        # second one while an earlier one is still undecided here, since
+        # propose() is only ever triggered by this button).
+        pending = next((p for p in reversed(proposals) if p.get("status") == "proposed"), None)
+        decided = [p for p in proposals if p is not pending]
+
+        if decided:
+            st.markdown(
+                '<div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted); '
+                'margin-bottom:0.4rem;">HISTORY — what was tried, and what happened</div>',
+                unsafe_allow_html=True,
+            )
+            for proposal in reversed(decided):
+                _render_remediation_history_row(proposal)
+            st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
+
+        if pending:
+            _render_remediation_pending_proposal(
+                services, investigation_id, pending, report, report_key, approve_job_key
+            )
+            return
+
+        if not proposals:
+            st.markdown(
+                '<div style="font-size:13px; color:var(--text-secondary); margin-bottom:0.6rem; line-height:1.5;">'
+                "Gemini can propose one action — restarting a service, rebooting the instance, scaling an Auto "
+                "Scaling Group, or clearing disk space — grounded in this investigation's own root cause. "
+                "Nothing executes until you explicitly approve it, and every past attempt (if any) is shown "
+                "to Gemini so it won't blindly repeat one that already didn't help."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+        button_label = "🛠️ Propose Action" if not proposals else "🛠️ Propose Another Action"
+        if st.button(button_label, key=f"remediation_propose_button_{report_key}", type="primary"):
+            _start_remediation_propose(services, investigation_id, report_key, propose_job_key)
+
+
+def _render_remediation_history_row(proposal: dict) -> None:
+    action = proposal.get("action")
+    params = proposal.get("params") or {}
+    reason = proposal.get("reason") or ""
+    status = proposal.get("status") or "unknown"
+    execution_result = proposal.get("execution_result") or {}
+
+    action_label = _REMEDIATION_ACTION_LABELS.get(action, action or "No action proposed")
+    params_text = ", ".join(f"{k}={v}" for k, v in params.items())
+    result_text = execution_result.get("error") or execution_result.get("status") or ""
+
+    st.markdown(
+        f"""
+        <div style="padding:0.55rem 0; border-bottom:1px solid var(--border-subtle);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:0.3rem;">
+            <span style="font-size:13.5px; font-weight:600; color:var(--text-primary);">
+              {html.escape(action_label)}{(" · " + html.escape(params_text)) if params_text else ""}
+            </span>
+            {_remediation_status_badge(status)}
+          </div>
+          <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.5;">
+            <strong>Why:</strong> {html.escape(reason) if reason else "—"}
+          </div>
+          {f'<div style="font-size:12px; color:var(--text-muted); margin-top:2px;"><strong>What happened:</strong> {html.escape(str(result_text))}</div>' if result_text else ""}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_remediation_pending_proposal(
+    services, investigation_id: str, proposal: dict, report: dict, report_key: str, approve_job_key: str
+) -> None:
+    """Deliberately ordered top-to-bottom as: what happened -> what Gemini
+    wants to do and why -> the approve/reject buttons, last. The human
+    should be able to read and verify the first two sections before the
+    action buttons are even in view, rather than everything arriving at
+    once as a single glance."""
+    action = proposal.get("action")
+    params = proposal.get("params") or {}
+    reason = proposal.get("reason") or ""
+    proposal_id = proposal.get("proposal_id")
+
+    root_cause = report.get("root_cause") or report.get("summary") or "No root cause recorded for this investigation."
+
+    st.markdown(
+        '<div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted); '
+        'margin-bottom:0.4rem;">WHAT HAPPENED</div>'
+        f'<div style="background:var(--red-soft); border:1px solid rgba(239,68,68,0.3); border-radius:var(--radius-sm); '
+        f'padding:0.75rem 1rem; font-size:13px; color:var(--text-primary); line-height:1.5; margin-bottom:0.9rem;">'
+        f'{html.escape(str(root_cause))}</div>',
+        unsafe_allow_html=True,
+    )
+
+    if action is None:
+        st.markdown(
+            '<div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted); '
+            'margin-bottom:0.4rem;">WHAT GEMINI RECOMMENDS</div>',
+            unsafe_allow_html=True,
+        )
+        st.info(
+            ("Gemini did not find an action worth proposing for this. " + reason) if reason
+            else "Gemini did not find an action worth proposing for this."
+        )
+        if st.button("Dismiss", key=f"remediation_dismiss_{report_key}_{proposal_id}"):
+            _handle_remediation_reject(services, investigation_id, proposal_id, report_key)
+        return
+
+    action_label = _REMEDIATION_ACTION_LABELS.get(action, action)
+    params_text = ", ".join(f"{k}={v}" for k, v in params.items()) or "no parameters"
+
+    st.markdown(
+        f"""
+        <div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:var(--text-muted); margin-bottom:0.4rem;">
+          WHAT GEMINI WANTS TO DO — AWAITING YOUR APPROVAL
+        </div>
+        <div style="background:var(--amber-soft, rgba(245,158,11,0.1)); border:1px solid rgba(245,158,11,0.3);
+                    border-radius:var(--radius-sm); padding:0.9rem 1.1rem; margin-bottom:0.5rem;">
+          <div style="font-size:14px; font-weight:600; color:var(--text-primary); margin-bottom:4px;">
+            {html.escape(action_label)} ({html.escape(params_text)})
+          </div>
+          <div style="font-size:13px; color:var(--text-secondary); line-height:1.5;">
+            <strong>Why this action:</strong> {html.escape(reason) if reason else "—"}
+          </div>
+        </div>
+        <div style="font-size:12px; color:var(--text-muted); margin-bottom:0.7rem;">
+          Nothing has run yet. Review what happened and what's proposed above, then choose below.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col_approve, col_reject = st.columns(2)
+    with col_approve:
+        if st.button(
+            "✅ Approve & Run", key=f"remediation_approve_{report_key}_{proposal_id}",
+            type="primary", width="stretch",
+        ):
+            _start_remediation_approve(services, investigation_id, proposal_id, report_key, approve_job_key)
+    with col_reject:
+        if st.button(
+            "✖ Reject", key=f"remediation_reject_{report_key}_{proposal_id}", width="stretch",
+        ):
+            _handle_remediation_reject(services, investigation_id, proposal_id, report_key)
+
+
+def _start_remediation_propose(services, investigation_id: str, report_key: str, propose_job_key: str) -> None:
+    try:
+        started = services.remediation.start_propose(investigation_id)
+    except RemediationActionError as exc:
+        st.session_state[f"{_REMEDIATION_ERROR_KEY}_{report_key}"] = str(exc)
+        st.rerun()
+        return
+
+    st.session_state[propose_job_key] = {"job_id": started.get("job_id"), "investigation_id": investigation_id}
+    st.rerun()
+
+
+@st.fragment(run_every=2)
+def _remediation_propose_pending_fragment(services, report_key: str, propose_job_key: str) -> None:
+    job_info = st.session_state.get(propose_job_key)
+    if not job_info:
+        return
+
+    try:
+        status = services.remediation.get_job_status(job_info["investigation_id"], job_info["job_id"])
+    except RemediationActionError:
+        st.caption("🛠️ Asking Gemini to propose a remediation action… reconnecting to backend status feed…")
+        return
+
+    if status is None:
+        st.session_state.pop(propose_job_key, None)
+        st.session_state[f"{_REMEDIATION_ERROR_KEY}_{report_key}"] = (
+            "Lost track of this remediation proposal (the backend may have restarted). Please try again."
+        )
+        st.rerun()
+        return
+
+    job_status = status.get("status")
+
+    if job_status in ("QUEUED", "RUNNING"):
+        st.caption("🛠️ Asking Gemini to propose a remediation action, grounded in this investigation's root cause…")
+        return
+
+    if job_status == "FAILED":
+        st.session_state.pop(propose_job_key, None)
+        st.session_state[f"{_REMEDIATION_ERROR_KEY}_{report_key}"] = status.get("error") or "Remediation proposal failed."
+        st.rerun()
+        return
+
+    # COMPLETED - the proposal record is already persisted server-side;
+    # drop the job and let the normal render path pick it up via
+    # get_history() on the next rerun.
+    st.session_state.pop(propose_job_key, None)
+    st.rerun()
+
+
+def _start_remediation_approve(
+    services, investigation_id: str, proposal_id: str, report_key: str, approve_job_key: str
+) -> None:
+    try:
+        started = services.remediation.start_approve(investigation_id, proposal_id)
+    except RemediationActionError as exc:
+        st.session_state[f"{_REMEDIATION_ERROR_KEY}_{report_key}"] = str(exc)
+        st.rerun()
+        return
+
+    st.session_state[approve_job_key] = {
+        "job_id": started.get("job_id"), "investigation_id": investigation_id, "proposal_id": proposal_id,
+    }
+    st.rerun()
+
+
+@st.fragment(run_every=2)
+def _remediation_approve_pending_fragment(services, report_key: str, approve_job_key: str) -> None:
+    job_info = st.session_state.get(approve_job_key)
+    if not job_info:
+        return
+
+    try:
+        status = services.remediation.get_job_status(job_info["investigation_id"], job_info["job_id"])
+    except RemediationActionError:
+        st.caption("🛠️ Running the approved action on AWS… reconnecting to backend status feed…")
+        return
+
+    if status is None:
+        st.session_state.pop(approve_job_key, None)
+        st.session_state[f"{_REMEDIATION_ERROR_KEY}_{report_key}"] = (
+            "Lost track of this remediation execution (the backend may have restarted). Check the history "
+            "below before retrying - it may have already run."
+        )
+        st.rerun()
+        return
+
+    job_status = status.get("status")
+
+    if job_status in ("QUEUED", "RUNNING"):
+        st.caption("🛠️ Running the approved action on AWS…")
+        return
+
+    if job_status == "FAILED":
+        st.session_state.pop(approve_job_key, None)
+        st.session_state[f"{_REMEDIATION_ERROR_KEY}_{report_key}"] = status.get("error") or "Remediation execution failed."
+        st.rerun()
+        return
+
+    # COMPLETED - the proposal record is already persisted server-side
+    # (status "executed", with its execution_result) - drop the job and
+    # let the normal render path pick it up via get_history().
+    st.session_state.pop(approve_job_key, None)
+    st.rerun()
+
+
+def _handle_remediation_reject(services, investigation_id: str, proposal_id: str, report_key: str) -> None:
+    try:
+        services.remediation.reject(investigation_id, proposal_id)
+    except RemediationActionError as exc:
+        st.session_state[f"{_REMEDIATION_ERROR_KEY}_{report_key}"] = str(exc)
     st.rerun()
 
 

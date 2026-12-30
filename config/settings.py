@@ -286,3 +286,20 @@ LOG_BACKUP_COUNT = 5
 # (see utils/logger.py).
 LOG_TIMEZONE = os.getenv("LOG_TIMEZONE", "Asia/Kolkata")
 
+# =========================================================
+# Remediation actions (human-approved, Gemini-proposed)
+# =========================================================
+# A Gemini proposal only ever names ONE of a small, fixed action-type
+# enum (utils/remediation_actions.py) and fills in a few already-
+# constrained parameters - it never writes a command, path, or anything
+# that reaches AWS directly. A human must explicitly "Approve & Run"
+# before anything executes; nothing here is auto-executed the way Log
+# Investigation is.
+
+# How long an SSM Run Command is polled for before giving up - the
+# discover_running_services() call and the actual remediation commands
+# (restart/disk-cleanup) are both ordinary shell commands expected to
+# finish quickly.
+REMEDIATION_SSM_POLL_TIMEOUT_SECONDS = 30
+REMEDIATION_SSM_POLL_INTERVAL_SECONDS = 1.0
+

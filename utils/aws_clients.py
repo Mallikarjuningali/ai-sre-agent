@@ -80,3 +80,14 @@ def get_s3_client():
         "s3",
         region_name=REGION
     )
+
+
+def get_ssm_client():
+    """AWS Systems Manager - used by the Remediation actions feature
+    (collector/remediation.py, SendCommand/GetCommandInvocation for
+    restart_service/clear_disk_space and DescribeInstanceInformation for
+    service discovery)."""
+    return boto3.client(
+        "ssm",
+        region_name=REGION
+    )

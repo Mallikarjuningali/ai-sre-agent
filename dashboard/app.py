@@ -14,7 +14,9 @@ import streamlit as st
 
 from components.sidebar import render_sidebar
 from components.theme import configure_page, inject_theme
-from components.views import analytics, cost_explorer, history, investigation, overview, report_viewer, settings
+from components.views import (
+    analytics, cost_explorer, history, investigation, overview, report_viewer, run_command, settings,
+)
 from services import DataSourceError, build_services, load_config
 
 PAGES = {
@@ -24,6 +26,7 @@ PAGES = {
     "history": ("Execution History", history),
     "analytics": ("Analytics", analytics),
     "cost_explorer": ("Cost Explorer", cost_explorer),
+    "run_command": ("Run Command", run_command),
     "settings": ("Settings", settings),
 }
 

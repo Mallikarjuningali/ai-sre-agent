@@ -56,6 +56,18 @@ from api.log_investigation_manager import (
     LogInvestigationManager,
     LogInvestigationNotFoundError,
 )
+from api.remediation_manager import (
+    RemediationInvalidStateError,
+    RemediationManager,
+    RemediationNotFoundError,
+)
+from api.run_command_manager import (
+    RunCommandExecutionError,
+    RunCommandInvalidRequestError,
+    RunCommandUnknownInstanceError,
+    run_command,
+)
+from utils import run_command_store
 from utils.dashboard_export import FEED_DIR, build_resources_json, load_current_contexts
 from utils.cost_dashboard_export import FEED_DIR as COST_FEED_DIR
 from utils.execution_cleanup import delete_executions
@@ -92,6 +104,12 @@ follow_up_manager = FollowUpManager()
 # metrics and never runs as part of a normal investigation. See
 # api/log_investigation_manager.py's module docstring.
 log_investigation_manager = LogInvestigationManager()
+
+# Remediation actions - optional, explicitly user-triggered, human-approved.
+# The only feature in this codebase that can mutate real AWS state. See
+# api/remediation_manager.py's module docstring for the propose/approve/
+# reject lifecycle and the allowlist/validation boundary it sits behind.
+remediation_manager = RemediationManager()
 
 
 class ResourceInvestigationRequest(BaseModel):
@@ -250,6 +268,101 @@ def get_log_investigation_results(investigation_id: str):
         return log_investigation_manager.get_results(investigation_id)
     except LogInvestigationNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/investigation/{investigation_id}/remediation/propose")
+def propose_remediation(investigation_id: str):
+    """Triggers the optional Remediation actions propose step for this
+    investigation_id (same f"{run_id}__{resource_id}" shape as Log
+    Investigation above). Read-only - reads the existing report/context
+    and asks Gemini to propose at most one action from the fixed
+    allowlist (utils/remediation_actions.py); no AWS mutation ever
+    happens here. See api/remediation_manager.py's module docstring.
+
+    Async: the Gemini call (+ possibly one SSM service-discovery call)
+    runs on its own thread, not inside this request - returns {job_id,
+    status: "QUEUED"} immediately. Poll
+    GET /investigation/{investigation_id}/remediation/jobs/{job_id}."""
+    return remediation_manager.start_propose(investigation_id)
+
+
+@app.post("/investigation/{investigation_id}/remediation/{proposal_id}/approve")
+def approve_remediation(investigation_id: str, proposal_id: str):
+    """The ONLY route in this feature that can mutate AWS - requires an
+    existing "proposed" proposal_id from propose() above. Re-validates
+    the stored proposal against freshly-read live facts immediately
+    before executing (see approve_and_execute()'s own docstring).
+
+    Async, same convention as propose() above - poll
+    GET /investigation/{investigation_id}/remediation/jobs/{job_id}."""
+    return remediation_manager.start_approve_and_execute(investigation_id, proposal_id)
+
+
+@app.post("/investigation/{investigation_id}/remediation/{proposal_id}/reject")
+def reject_remediation(investigation_id: str, proposal_id: str):
+    """Audit-trail only - no AWS call, so this runs synchronously rather
+    than through the job-poll pattern the other two routes use."""
+    try:
+        return remediation_manager.reject(investigation_id, proposal_id)
+    except RemediationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RemediationInvalidStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.get("/investigation/{investigation_id}/remediation/jobs/{job_id}")
+def get_remediation_job(investigation_id: str, job_id: str):
+    """Poll target for the job either POST .../propose or POST
+    .../{proposal_id}/approve started - same always-200-while-known,
+    error_status-carries-the-real-code convention as the Log
+    Investigation job routes above."""
+    job = remediation_manager.get_job_status(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job_id")
+    return job
+
+
+@app.get("/investigation/{investigation_id}/remediation")
+def get_remediation_history(investigation_id: str):
+    """The full append-only propose/approve/reject/execute audit trail
+    for this investigation - empty list if nothing has ever been
+    proposed, lets the dashboard redisplay prior proposals after a page
+    reload without re-running Gemini."""
+    try:
+        return {"investigation_id": investigation_id, "proposals": remediation_manager.get_proposals(investigation_id)}
+    except RemediationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+class RunCommandRequest(BaseModel):
+    command: str
+
+
+@app.post("/instances/{instance_id}/run-command")
+def run_instance_command(instance_id: str, body: RunCommandRequest):
+    """Human-only, free-form admin tool - runs body.command on
+    instance_id via SSM Run Command (AWS-RunShellScript). No Gemini
+    involvement and no fixed action menu, unlike Remediation actions
+    above: the human typing the command, and the dashboard's own
+    confirmation step before this is ever called, are this endpoint's
+    entire security boundary. See api/run_command_manager.py."""
+    try:
+        return run_command(instance_id, body.command)
+    except RunCommandUnknownInstanceError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RunCommandInvalidRequestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RunCommandExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/run-command/history")
+def get_run_command_history():
+    """The full append-only audit trail of every ad-hoc command ever
+    run through run_instance_command() above, across all instances -
+    newest last. Small by construction (this is a manual, human-driven
+    tool), so no pagination."""
+    return {"records": run_command_store.list_records()}
 
 
 @app.get("/resources")
